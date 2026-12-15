@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# The login that every new Redmine has.
+ADMIN_AUTH="Basic $(printf admin:admin | base64)"
+export ADMIN_AUTH
+
 docker compose up -d --build --wait
 docker compose exec -T redmine bundle exec rake redmine:load_default_data REDMINE_LANG=en
 docker compose exec -T postgres psql -U redmine -v ON_ERROR_STOP=1 <setup.sql

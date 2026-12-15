@@ -5,7 +5,7 @@ services:
     image: postgres:16
     environment:
       POSTGRES_USER: redmine
-      POSTGRES_PASSWORD: redmine
+      POSTGRES_HOST_AUTH_METHOD: trust # no password: only this network reaches it
       POSTGRES_DB: redmine
     healthcheck:
       test: pg_isready -h 127.0.0.1 -U redmine
@@ -26,7 +26,6 @@ services:
       REDMINE_DB_POSTGRES: proxy
       REDMINE_DB_PORT: "6433"
       REDMINE_DB_USERNAME: redmine
-      REDMINE_DB_PASSWORD: redmine
       REDMINE_DB_DATABASE: redmine
       SECRET_KEY_BASE: only-for-this-test
     volumes:
@@ -42,6 +41,8 @@ services:
   interleave:
     image: interleave
     profiles: [tools]
+    environment:
+      ADMIN_AUTH: ${ADMIN_AUTH:-}
     volumes:
       - data:/data
       - .:/realapp:ro
