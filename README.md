@@ -53,17 +53,17 @@ It is not only for toy apps. In [Redmine](https://www.redmine.org), an open-sour
 
 ## Use it on your app
 
+Get a binary from the [releases](https://github.com/gauriiiiiiiiiiii/InterLeave/releases), use the Docker image `ghcr.io/gauriiiiiiiiiiii/interleave`, or run `go install ./cmd/interleave` in a clone (needs Go 1.26 and a C compiler).
+
 Your app has to add a small comment to each query that says which request it belongs to. Then you run:
 
 ```
-go install ./cmd/interleave      # from a clone; needs Go 1.26 and a C compiler
-
 interleave proxy --upstream localhost:5432 --events events.jsonl --control localhost:6434
 interleave analyze --database-url postgres://localhost/mydb
 interleave confirm --config interleave.yaml -o report.html
 ```
 
-**`confirm` resets the database before every run, so only use a test database.** The [guide](docs/GUIDE.md#12-use-it-on-your-own-app) goes through each step.
+**`confirm` resets the database before every run, so only use a test database.** The [guide](docs/GUIDE.md#12-use-it-on-your-own-app) goes through each step. In CI, add `--fail-on-race` to make the job fail when a race is confirmed.
 
 ## Good to know
 

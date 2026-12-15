@@ -2,6 +2,16 @@
 
 This one document explains the whole project: the problem, the ideas, the code, the decisions, and how we know that it works. You only need to know basic SQL and a little Go.
 
+**How to read it**
+
+| You have | Read |
+| --- | --- |
+| 10 minutes | [The problem](#1-the-problem), [what Interleave does](#2-what-interleave-does), and [how to present it](#how-to-present-the-project) |
+| 1 hour | Also [Postgres](#4-background-what-you-need-to-know-about-postgres), [the four races](#5-the-four-races), and [one request, followed through everything](#7-one-request-followed-through-everything). Run the demo. |
+| An afternoon | Everything, with the code open next to it. Then answer the [interview questions](#13-interview-questions) aloud before you read the answers. |
+
+**Contents**
+
 1. [The problem](#1-the-problem)
 2. [What Interleave does](#2-what-interleave-does)
 3. [Try it](#3-try-it)
@@ -47,6 +57,8 @@ This is a **race condition**: the result depends on timing. Such bugs are hard t
 - **Tests don't show them.** A test sends one request at a time.
 - **They can't be repeated.** The gap between step 1 and step 2 is about a millisecond. It happens once a week in production, and never on your laptop.
 - **A transaction alone does not help.** Many developers believe that `BEGIN ... COMMIT` solves this. With the default settings of Postgres, it does not.
+
+If you remember only one sentence from this guide: **the app decided based on something that was no longer true when it acted.**
 
 ## 2. What Interleave does
 
@@ -132,6 +144,16 @@ All of them have the same shape: **read, decide, write, and the world changed in
 
 Read a row, then write the same row, in one transaction. Example: the coupon above. Also `wallet.go` (read the balance, write the new balance) and `checkout.go` (read the stock, write stock minus one).
 
+This is the buggy code, shortened. It looks fine, and it even uses a transaction:
+
+```go
+tx.QueryRow(ctx, `SELECT used, discount FROM coupons WHERE code = $1`, code).Scan(&used, &discount)
+if used {
+    return conflict("coupon already used")
+}
+tx.Exec(ctx, `UPDATE coupons SET used = true WHERE code = $1`, code)
+```
+
 Three ways to fix it:
 
 ```sql
@@ -149,13 +171,50 @@ UPDATE products SET stock = stock - 1 WHERE id = $1 AND stock > 0;
 
 Read and write are in **different transactions**. `refund.go` even uses `FOR UPDATE`, which looks safe. But the `SELECT` runs in autocommit, so its transaction ends at once, and the lock is gone before the write starts. The fix is one transaction around both.
 
+```
+request A                                      request B
+SELECT ... FOR UPDATE  -> not refunded
+(transaction ends, lock gone)
+                                               SELECT ... FOR UPDATE  -> not refunded
+                                               BEGIN, refund, COMMIT
+BEGIN, refund, COMMIT                          the money was paid back twice
+```
+
 ### Insert race
 
 Look for a row, don't find it, insert it. `signup.go` checks whether a username is free. You can't lock a row that does not exist, so `FOR UPDATE` does not help. The fix is a **unique index**: the database refuses the second row.
 
+```
+request A                                      request B
+count users named "gopher"  -> 0
+                                               count users named "gopher"  -> 0
+                                               INSERT "gopher", COMMIT
+INSERT "gopher", COMMIT                        two users with one name
+```
+
 ### Write skew
 
 Two requests read the same data, and each changes a **different** row. In `oncall.go`, the rule is "at least one doctor is on call". Two doctors are on call. Both want to leave. Both requests count two doctors, so both think it is fine, and each one changes only its own row. No row is written twice, so row locks see no conflict. The fix is `SERIALIZABLE` with a retry, or locking all rows that were counted.
+
+```
+request A (doctor 1)                           request B (doctor 2)
+count doctors on call  -> 2
+                                               count doctors on call  -> 2
+                                               doctor 2 leaves, COMMIT
+doctor 1 leaves, COMMIT                        nobody is on call
+```
+
+### Which fix helps against which race
+
+| Fix | Lost update | Scope bug | Insert race | Write skew |
+| --- | --- | --- | --- | --- |
+| Check again in the `UPDATE` | yes | yes | no | no |
+| `SELECT ... FOR UPDATE` | yes | only together with one transaction | no, there is no row to lock | yes, if it locks all rows that were checked |
+| Unique index | no | no | yes | no |
+| `REPEATABLE READ` and retry | yes | no | no | no |
+| `SERIALIZABLE` and retry | yes | no | yes | yes |
+
+Why not use `SERIALIZABLE` everywhere? Every transaction must then be ready to fail with `40001` and start again, and busy tables fail more often. A check inside the `UPDATE` or a unique index is cheaper and simpler when it fits.
 
 ## 6. How the code works
 
@@ -180,7 +239,19 @@ A good order to read the code: `framer.go`, `tap.go`, `server.go`, `tracker.go`,
 
 ### Proxy (`internal/proxy`)
 
-For each app connection, the proxy opens one connection to Postgres and starts two goroutines, one per direction. Each one reads bytes, shows them to the **tap**, and writes the same bytes to the other side.
+For each app connection, the proxy opens one connection to Postgres. One goroutine per direction reads bytes, shows them to the **tap**, and writes the same bytes to the other side. This is the heart of the proxy, from `server.go`:
+
+```go
+n, readErr := src.Read(buf)
+if n > 0 {
+    observe(buf[:n])                                  // first show it to the tap
+    if _, err := dst.Write(buf[:n]); err != nil {     // then pass it on
+        return
+    }
+}
+```
+
+The order of these two calls matters. A query is in the decoder's queue before Postgres has even received it. So its answer can never be in the queue before it.
 
 The most important rule is: **the app must never suffer because of us**.
 
@@ -188,11 +259,33 @@ The most important rule is: **the app must never suffer because of us**.
 - The tap puts messages into a channel with limited space. If the decoder is too slow and the channel is full, the message is **dropped and counted**. The app never waits for the decoder.
 - If our decoder crashes (a Go panic), only the recording of this connection stops. The connection lives on.
 
+This is how the tap drops a message instead of waiting, from `tap.go`. A `select` with a `default` case never blocks:
+
+```go
+select {
+case t.items <- item{dir: dir, msg: m, at: time.Now(), gap: t.gap, quiet: t.outstanding <= 0}:
+    t.gap = false
+default:                       // the channel is full
+    t.gap = true               // the next message tells the decoder about the hole
+    t.counters.dropped.Add(1)
+}
+```
+
 Passwords are never recorded. Of a result, only the first row is.
+
+**Who runs where.** Three goroutines work for each connection:
+
+| Goroutine | Job | Shares with the others |
+| --- | --- | --- |
+| App to Postgres | forwards queries, fills the channel | the channel, and a small state behind a mutex |
+| Postgres to app | forwards answers, fills the channel | the same |
+| Decoder | empties the channel, runs the Tracker, writes events | only the channel; the Tracker belongs to it alone, so it needs no lock |
+
+The mutex in the tap protects two things that must change together: the order of the messages in the channel, and the number of open queries. It is held only for a moment, because the send inside it never waits.
 
 ### Framer and Tracker (`internal/protocol`)
 
-TCP is a stream. One read can return half a message, or three and a half. The **Framer** collects bytes until a message is complete.
+TCP is a stream. One read can return half a message, or three and a half. The **Framer** collects bytes until a message is complete. It reads the type and the length from the first five bytes, and then knows how many bytes are still missing. It keeps at most 64 KB of a message, so a huge value can't fill the memory. The app still gets all of it.
 
 The **Tracker** finds out which answer belongs to which query. Postgres always answers in order, so a queue is enough: a query goes in at the back, and the next answer belongs to the query at the front. There are two special cases. One simple query can hold several statements. And after an error, Postgres skips everything up to the next `Sync`, so the Tracker does the same.
 
@@ -235,6 +328,15 @@ Pausing needs a different way of forwarding. The normal decoder works on a copy 
 
 A breakpoint says: "in request X, after the read with this fingerprint, stop before the next statement". A **fingerprint** is a hash of a statement without its values.
 
+The gate holds a message simply by not returning from the function that was asked. The goroutine waits on channels, and the bytes stay in the proxy:
+
+```go
+select {
+case <-p.open:     // released by the confirmer, or timed out
+case <-c.done:     // the connection is gone
+}
+```
+
 Details that matter:
 
 - `BEGIN` and `COMMIT` are let through. Otherwise the lock of an autocommit read would still be held while B runs, and a scope bug would look safe.
@@ -262,7 +364,13 @@ One run looks like this:
 | **not reproduced** | the timing was forced, and the rule holds anyway, for example because Postgres rejected A with an error |
 | **inconclusive** | the timing could not be forced; the report says why |
 
-To find out whether B waits for A, it asks Postgres: `pg_blocking_pids(pid)` returns the connections that block another one.
+To find out whether B waits for A, it asks Postgres every 10 ms. `pg_blocking_pids(pid)` returns the connections that block another one. A is the only request that is paused, so whoever A blocks is B:
+
+```sql
+SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_blocking_pids(pid) && $1::int[])
+```
+
+Every wait has a time limit, 5 seconds by default.
 
 ## 7. One request, followed through everything
 
@@ -315,7 +423,17 @@ To find out whether B waits for A, it asks Postgres: `pg_blocking_pids(pid)` ret
 | Tests of the tests | We broke about 35 lines on purpose, one at a time (for example "ignore locks"), and checked that a test fails. Where none did, we added one. |
 | A real app | Redmine, see below. |
 
-Run them with `go test ./...`. This needs Docker. `./demo/run.sh` is the test of the whole thing in containers.
+**Bugs that this work found.** They are good stories for an interview, because each one shows a different way of testing:
+
+| Bug | How it was found |
+| --- | --- |
+| A scenario could blame the wrong code if an endpoint had several findings | running a real app, Redmine |
+| The confirmer used an old state of the breakpoint: a race condition in the race detector | a wrong message about why a replay had failed |
+| A row that a transaction had just inserted itself was reported as a lost update, although nobody else can see it yet | reading the analyzer again, then a failing test |
+| A replayed request followed redirects, so the next page ran under the same request ID and could be paused instead | reading the code again, then a failing test |
+| Go 1.26.0 had 39 known security problems in its standard library | `govulncheck`; fixed by building with 1.26.12 |
+
+Run the tests with `go test ./...`. This needs Docker. `./demo/run.sh` is the test of the whole thing in containers.
 
 ### What the proxy costs
 
@@ -365,6 +483,8 @@ The other findings are only **potential**. Many of them are the same shared code
 
 ## 12. Use it on your own app
 
+**0. Install.** Take a binary from the [releases](https://github.com/gauriiiiiiiiiiii/InterLeave/releases), use the Docker image `ghcr.io/gauriiiiiiiiiiii/interleave`, or run `go install ./cmd/interleave` in a clone, which needs Go 1.26 and a C compiler.
+
 **1. Tag the queries.** Add a comment to each query with the route and the request ID. The request ID must come from the `X-Request-ID` header, and each request needs its own ID. `demo/buggyshop/tag.go` does it in 30 lines of Go. For Rails, copy `test/realapp/additional_environment.rb`.
 
 **2. Record.** Start the proxy, and let the app connect to port 6433 instead of 5432:
@@ -407,15 +527,98 @@ scenarios:
 interleave confirm --config interleave.yaml -o report.html
 ```
 
+**5. Keep it in CI.** With `--fail-on-race`, the command writes the report and then exits with an error if a race was confirmed. After a fix, use `pause_after` in the scenario: the finding is gone, but the test stays.
+
+```
+interleave confirm --config interleave.yaml -o report.html --fail-on-race
+```
+
 **Write the rule with care.** Think about what the bug would change. For the wallet, "the sum of all balances stays the same" does not notice two equal transfers to the same person, because both balances lose the same transfer. Interleave checks that the rule holds before the requests run, but it can't know whether the rule would notice the bug.
 
 ## 13. Interview questions
 
+### How to present the project
+
+**In 30 seconds.** "Interleave finds race conditions in apps that use Postgres. It is a proxy between the app and the database. It records the SQL of each API request and looks for code that reads something, decides, and then writes, without protecting the gap. Then it proves the bug: it sends two real requests, pauses the first one exactly in that gap, lets the second one run, and checks a business rule. In Redmine, a real open-source app, it proved two races."
+
+**In 2 minutes**, add these four points, in this order:
+
+1. The coupon example. Draw the timeline from [section 1](#1-the-problem).
+2. Why a proxy: it works for every language, and only something in the middle can pause a request.
+3. The hard part: the app must never wait for the recording. So the decoder works on a copy, and when it is too slow, messages are dropped and counted.
+4. The proof: "potential" becomes "confirmed" only when a real rule was broken. If the second request waits for a lock, the code is protected.
+
+**Show it live.** Run `./demo/run.sh` before the interview, because the first build takes minutes. Then open `report.html` and go through one finding. Keep `demo/buggyshop/coupons.go` open and show the buggy version and the fixed one, which are next to each other.
+
+**Numbers to remember**
+
+| | |
+| --- | --- |
+| Planted races found and confirmed | 6 of 6, each in 5 of 5 runs |
+| Fixed versions wrongly confirmed | 0 of 6 |
+| Redmine | 73% of the statements understood, 2 races confirmed |
+| Cost of the proxy | about 0.1 to 0.3 ms per statement, measured on a busy laptop |
+| Postgres versions tested | 14 to 18 |
+
+### About the project
+
 **What is this project, in one sentence?**
 A proxy for Postgres that finds race conditions in the SQL of an app, and then proves them by forcing the bad timing.
 
+**Why is that useful? Can't you find races in a code review?**
+Sometimes. But each line looks correct, and the bug is in what happens between two lines. With an ORM, you don't even see the SQL. And a reviewer can only say "maybe"; a replay shows it.
+
+**How do you avoid false alarms?**
+Locks, conditions, unique indexes and isolation levels are all checked. What is not understood is counted and never guessed. And findings stay "potential" until a replay has broken a real rule.
+
+**Can "confirmed" be wrong?**
+Only if the rule is wrong, or if something else changes the data during the run, such as a background job. That is why the data is reset and the rule is checked before each run.
+
+**Can "safe" be wrong?**
+It is true for these two requests and this pause. Another path through the same code can still have a race. Tests can show that a bug exists, but not that there is none.
+
+**Is this idea new?**
+The analysis is based on known research. The paper *ACIDRain* (Warszawski and Bailis, SIGMOD 2017) finds such anomalies in web apps from their SQL logs, and "scope bug" is close to what it calls a scope-based anomaly. *Feral Concurrency Control* (Bailis and others, SIGMOD 2015) shows that uniqueness checks in ORMs are not safe. Postgres has `isolationtester`, which runs interleavings that you write by hand. Interleave combines the steps: it gets the interleaving from real traffic and forces it on the running app.
+
+**What was the hardest bug?**
+The confirmer asked for the state of the breakpoint and then noticed that request A had finished. Between these two steps A had passed the read, so the state was old, and the message was wrong. It was a race condition in the race detector. Now it asks again after A has finished.
+
+**What did the real app teach you?**
+One endpoint can have several findings. The first version used the same rule for all of them, so it could have blamed the wrong code. Now the scenario has to name the finding.
+
+### About Postgres
+
 **Why does a transaction not prevent a lost update?**
 Under `READ COMMITTED`, a `SELECT` does not lock. Two transactions can read the same value before either writes. The second `UPDATE` waits for the first one, but then it writes a value that was computed from the old data.
+
+**Why is `UPDATE ... SET stock = stock - 1 WHERE stock > 0` safe?**
+The `UPDATE` locks the row. If another transaction holds the lock, it waits, then reads the new version of the row and checks the `WHERE` again on that. So it never uses an old value.
+
+**What happens to a lost update under `REPEATABLE READ`?**
+The second `UPDATE` waits. When the first transaction commits, Postgres sees that the row changed after the second one took its picture of the data, and stops it with error `40001`. The app has to run the whole transaction again.
+
+**How does `SERIALIZABLE` work?**
+Postgres remembers what each transaction has read and written. It does not make anybody wait for that. If the pattern could not have happened one after the other, it stops one transaction with `40001`. Sometimes it stops one that would have been fine, so a retry is always needed.
+
+**What is write skew, and why do row locks not see it?**
+Two transactions read the same data and write different rows. No row is written by both, so there is no conflict on a row. `SERIALIZABLE` also keeps track of what was read and stops one of them.
+
+**Why can't `FOR UPDATE` fix the signup race?**
+It locks rows that exist. While the name is free, there is no row. A unique index works, because the index itself is the place where both inserts meet.
+
+**What is the difference between `FOR UPDATE` and `FOR SHARE`?**
+Only one transaction can hold `FOR UPDATE` on a row, but many can hold `FOR SHARE`. If two hold `FOR SHARE` and both want to update, each waits for the other. That is a deadlock, and Postgres stops one of them.
+
+**Pessimistic or optimistic locking?**
+Pessimistic means lock first, as with `FOR UPDATE`. It is good if conflicts are common. Optimistic means check while writing, for example with a `version` column in the `WHERE`, and try again if 0 rows changed. It is good if conflicts are rare.
+
+**Why not use a mutex in the app?**
+It only works inside one process. As soon as two copies of the app run, each has its own mutex. The database is the one place that all of them share.
+
+**Would an idempotency key solve the coupon problem?**
+Only for the double click, where the same request comes twice. Two different customers with the same coupon have different keys.
+
+### About the proxy, networking and Go
 
 **How do you make sure that the proxy does not slow down or break the app?**
 Forwarding and decoding are separate. The copy goes into a channel with a limit, and the send never waits: if the channel is full, the message is dropped and counted. Bytes are never encoded again. A panic in the decoder is caught and only ends the recording. One test blocks the decoder completely and checks that 200 queries still get through.
@@ -426,29 +629,64 @@ Only whole messages are dropped, so the borders between messages are still known
 **Two goroutines feed one decoder. How do you know that a query comes before its answer?**
 The forwarder puts a message into the channel before it writes it to the socket. Postgres can't answer a query that it has not received yet.
 
+**You have a channel. Why also a mutex?**
+Both directions send to the channel, and each send also changes the number of open queries. Both must happen as one step, or the decoder could see "everything is quiet" at the wrong place in the order. The mutex makes them one step.
+
+**One `Read` returns half a message. What do you do?**
+TCP has no messages, only bytes. The Framer keeps what it has, reads the length from the header, and continues with the next `Read`. A fuzz test cuts the same stream at a random place and expects the same messages.
+
+**Why don't you read the Postgres traffic with a normal driver?**
+A driver talks to one side. The proxy has to pass on everything exactly, also messages that it does not know. So it forwards raw bytes and uses the message types of `pgx` only to decode the copy.
+
+**How does cancelling a query work?**
+The client opens a second connection and sends a `CancelRequest` with the process number and a secret key. The proxy passes it on as it is and closes when Postgres closes. A test cancels a long query through the proxy.
+
+**What about TLS?**
+The client asks with an `SSLRequest`, and the proxy answers `N` for no. Encrypted traffic could not be read. That is fine on a laptop or in CI, and one reason not to use it in production.
+
+**The app uses a connection pool. How do you know which request a query belongs to?**
+Not from the connection, because the next request may get the same one. Each query has a comment with the route and the request ID.
+
+**What if the comment is in a prepared statement that is used again?**
+Then it names the request that prepared it, not the one that runs it now. The Tracker marks such a run as `reused`, and its tag is ignored.
+
 **How do you pause a request at exactly the right place?**
 In confirm mode, each client message goes through a gate before it is forwarded. The gate knows the request from the tag and the statement from its fingerprint. After the read was answered, it holds the next statement of that request.
+
+**What if the confirmer crashes while a request is paused?**
+The timer is in the proxy. When it runs out, the request continues, so no transaction stays open with its locks.
 
 **How do you tell protected code from code where you were just unlucky with the timing?**
 While A is paused, I ask Postgres with `pg_blocking_pids` whether somebody waits for A. If B does, a lock protects the code. If B neither finishes nor waits for a lock, the result is inconclusive, not safe.
 
-**Why can't `FOR UPDATE` fix the signup race?**
-It locks rows that exist. While the name is free, there is no row. A unique index works, because the index itself is the place where both inserts meet.
+### Hard questions
 
-**What is write skew, and why do row locks not see it?**
-Two transactions read the same data and write different rows. No row is written by both, so there is no conflict on a row. `SERIALIZABLE` also keeps track of what was read and stops one of them.
+**What is the weakest part?**
+The parser understands only statements on one table. In Redmine that is 73%. I chose to skip joins and to show the number, because a guess would lead to wrong findings.
 
-**How do you avoid false alarms?**
-Locks, conditions, unique indexes and isolation levels are all checked. What is not understood is counted and never guessed. And findings stay "potential" until a replay has broken a real rule.
+**The app has to add comments to its SQL. Isn't that too much work?**
+It is the biggest step for a user. Many tools use the same format, called sqlcommenter, and Rails can do it by configuration. Without tags, Interleave guesses from the timing and lowers the confidence.
 
-**What was the hardest bug?**
-The confirmer asked for the state of the breakpoint and then noticed that request A had finished. Between these two steps A had passed the read, so the state was old, and the message was wrong. It was a race condition in the race detector. Now it asks again after A has finished.
+**Your benchmark shows only 15% of the direct speed. Isn't that bad?**
+That test does nothing but the smallest possible query, as fast as it can, so nearly all the time is the way through the proxy. What an API request feels is about 0.1 to 0.3 ms per statement. And the numbers come from a busy laptop, so they are only rough.
 
-**What did the real app teach you?**
-One endpoint can have several findings. My first version used the same rule for all of them, so it could have blamed the wrong code. Now the scenario has to name the finding.
+**Could it run in production?**
+Not today. It has no TLS, it is a single point of failure, and the recording contains customer data. For production I would record only a part of the traffic, without values, and do the replay somewhere else.
 
-**Is this idea new?**
-The analysis is based on known research. The paper *ACIDRain* (Warszawski and Bailis, SIGMOD 2017) finds such anomalies in web apps from their SQL logs, and "scope bug" is close to what it calls a scope-based anomaly. *Feral Concurrency Control* (Bailis and others, SIGMOD 2015) shows that uniqueness checks in ORMs are not safe. Postgres has `isolationtester`, which runs interleavings that you write by hand. Interleave combines the steps: it gets the interleaving from real traffic and forces it on the running app.
+**What would you do differently, or next?**
+Understand simple joins first, because that raises the coverage the most. Then suggest a scenario for each finding, so that the user only has to write the rule. More in [section 15](#15-ideas-for-later).
+
+### Check yourself
+
+You know the project well if you can do these without looking:
+
+1. Draw the timeline of each of the four races, and name the best fix.
+2. Explain why `refund.go` is wrong although it uses `FOR UPDATE`.
+3. Follow one `SELECT` from the app to `events.jsonl` and name every part it passes.
+4. Explain what happens when the channel is full.
+5. Explain why `BEGIN` and `COMMIT` are not held by the gate.
+6. Explain the difference between safe, not reproduced and inconclusive.
+7. Change a fixed endpoint back into a buggy one, run the demo, and predict the result first.
 
 ## 14. Words
 
@@ -472,4 +710,3 @@ The analysis is based on known research. The paper *ACIDRain* (Warszawski and Ba
 - Report "check in the app, then subtract in SQL".
 - Show findings that come from the same shared code as one.
 - Suggest a scenario for each finding.
-- A flag that makes `confirm` fail in CI if a race is confirmed.
