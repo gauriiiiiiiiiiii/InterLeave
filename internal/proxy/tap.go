@@ -53,7 +53,7 @@ func newTap(connID uint64, buffer int, onEvent func(uint64, protocol.Event), c *
 		outstanding: 1, // the startup message is answered by ReadyForQuery too
 	}
 	t.framers[clientToServer] = protocol.NewFramer(maxBody, skipClient, func(m protocol.Message) { t.offer(clientToServer, m) })
-	t.framers[serverToClient] = protocol.NewFramer(maxBody, skipServer, func(m protocol.Message) { t.offer(serverToClient, m) })
+	t.framers[serverToClient] = protocol.NewFramer(maxBody, skipServer(), func(m protocol.Message) { t.offer(serverToClient, m) })
 	return t
 }
 
@@ -61,8 +61,15 @@ func newTap(connID uint64, buffer int, onEvent func(uint64, protocol.Event), c *
 // COPY data, which is large and not needed.
 func skipClient(typ byte) bool { return typ == 'p' || typ == 'd' }
 
-// skipServer leaves out result rows and COPY data.
-func skipServer(typ byte) bool { return typ == 'D' || typ == 'd' }
+// skipServer leaves out COPY data and all but the first row of each result.
+func skipServer() func(typ byte) bool {
+	inRows := false
+	return func(typ byte) bool {
+		again := inRows && typ == 'D'
+		inRows = typ == 'D'
+		return again || typ == 'd'
+	}
+}
 
 // observe feeds forwarded bytes to the tap. Each direction has its own framer
 // and must be fed by a single goroutine.

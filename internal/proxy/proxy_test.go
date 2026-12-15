@@ -320,6 +320,23 @@ func TestShutdownWithASilentClient(t *testing.T) {
 	}
 }
 
+func TestOnlyTheFirstRowOfEachResultIsDecoded(t *testing.T) {
+	tp := newTap(1, 16, nil, &counters{})
+	row, _ := (&pgproto3.DataRow{Values: [][]byte{[]byte("x")}}).Encode(nil)
+	done, _ := (&pgproto3.CommandComplete{CommandTag: []byte("SELECT 3")}).Encode(nil)
+	for range 2 {
+		tp.observe(serverToClient, slices.Concat(row, row, row, done))
+	}
+	close(tp.items)
+	var types string
+	for it := range tp.items {
+		types += string(it.msg.Type)
+	}
+	if types != "DCDC" {
+		t.Errorf("decoded messages %s, want DCDC", types)
+	}
+}
+
 func TestNoGoroutinesLeak(t *testing.T) {
 	addr := fakePostgres(t, answerQueries)
 	before := runtime.NumGoroutine()

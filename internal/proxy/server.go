@@ -3,8 +3,11 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -12,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gauriiiiiiiiiiii/InterLeave/internal/gate"
 	"github.com/gauriiiiiiiiiiii/InterLeave/internal/protocol"
 )
 
@@ -29,7 +33,10 @@ type Config struct {
 	OnEvent func(connID uint64, e protocol.Event)
 	// TapBuffer is how many messages per connection may wait for decoding.
 	TapBuffer int
-	Logger    *slog.Logger
+	// Gate, if set, may hold back client messages. Forwarding then works
+	// message by message and waits for the gate.
+	Gate   *gate.Gate
+	Logger *slog.Logger
 }
 
 // Stats counts what happened since the server started.
@@ -143,19 +150,37 @@ func (s *Server) relayBoth(id uint64, client, upstream net.Conn) {
 	t := newTap(id, s.cfg.TapBuffer, s.cfg.OnEvent, &s.counters)
 	go t.decode()
 
+	observeClient := func(p []byte) { t.observe(clientToServer, p) }
+	observeServer := func(p []byte) { t.observe(serverToClient, p) }
+	forwardClient := func() { relay(upstream, client, observeClient) }
+	done := make(chan struct{})
+	if s.cfg.Gate != nil {
+		g := s.cfg.Gate.NewConn(done)
+		forwardClient = func() { relayMessages(upstream, client, g.Client, observeClient) }
+		framer := protocol.NewFramer(maxBody, skipForGate, g.Server)
+		observeServer = func(p []byte) {
+			t.observe(serverToClient, p)
+			framer.Write(p)
+		}
+	}
+
 	var fromClient sync.WaitGroup
 	fromClient.Go(func() {
-		relay(upstream, client, func(p []byte) { t.observe(clientToServer, p) })
+		forwardClient()
 		// Postgres sees the end of input, finishes up and closes, which ends
 		// the other direction.
 		closeWrite(upstream)
 	})
-	relay(client, upstream, func(p []byte) { t.observe(serverToClient, p) })
+	relay(client, upstream, observeServer)
+	close(done)
 	client.Close()
 	upstream.Close()
 	fromClient.Wait()
 	t.close()
 }
+
+// skipForGate keeps only BackendKeyData and ReadyForQuery.
+func skipForGate(typ byte) bool { return typ != 'K' && typ != 'Z' }
 
 // relay copies src to dst. It calls observe before writing, so a query is
 // always queued for decoding before its response can exist.
@@ -173,6 +198,38 @@ func relay(dst io.Writer, src io.Reader, observe func([]byte)) {
 			return
 		}
 	}
+}
+
+// relayMessages copies whole messages from src to dst and calls gate before
+// each one, which may block. It is slower than relay and only used while
+// confirming races.
+func relayMessages(dst io.Writer, src io.Reader, gate func(protocol.Message), observe func([]byte)) {
+	in := bufio.NewReaderSize(src, relayBufferSize)
+	for {
+		message, err := readMessage(in)
+		if err != nil {
+			return
+		}
+		gate(protocol.Message{Type: message[0], Body: message[5:]})
+		observe(message)
+		if _, err := dst.Write(message); err != nil {
+			return
+		}
+	}
+}
+
+func readMessage(in *bufio.Reader) ([]byte, error) {
+	header, err := in.Peek(5)
+	if err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(header[1:])
+	if length < 4 || length > 1<<30 {
+		return nil, fmt.Errorf("invalid message length %d", length)
+	}
+	message := make([]byte, 1+int(length))
+	_, err = io.ReadFull(in, message)
+	return message, err
 }
 
 func closeWrite(conn net.Conn) {
