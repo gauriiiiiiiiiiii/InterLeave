@@ -186,23 +186,29 @@ func extractSelect(sel *pg.SelectStmt) Statement {
 	}
 	s := Statement{
 		Kind: Select, Table: tableName(table), Read: columnsIn(sel), Where: columnsIn(sel.WhereClause),
-		Keys: equalities(sel.WhereClause), Outputs: map[string]string{},
-	}
-	for _, target := range sel.TargetList {
-		res := target.GetResTarget()
-		if column := columnName(res.GetVal()); column != "" {
-			name := column
-			if res.Name != "" {
-				name = res.Name
-			}
-			s.Outputs[name] = column
-		}
+		Keys: equalities(sel.WhereClause), Outputs: outputs(sel.TargetList),
 	}
 	s.ChecksExistence = isCount(sel)
 	for _, l := range sel.LockingClause {
 		s.Lock = lockStrength(l.GetLockingClause().GetStrength())
 	}
 	return s
+}
+
+// outputs maps the names of result columns to the table columns they show.
+func outputs(targets []*pg.Node) map[string]string {
+	columns := map[string]string{}
+	for _, target := range targets {
+		res := target.GetResTarget()
+		if column := columnName(res.GetVal()); column != "" {
+			name := column
+			if res.Name != "" {
+				name = res.Name
+			}
+			columns[name] = column
+		}
+	}
+	return columns
 }
 
 // existsQuery returns q for SELECT EXISTS(q).
@@ -286,7 +292,7 @@ func extractInsert(ins *pg.InsertStmt) Statement {
 	if hasSubquery(ins) {
 		return unknown("subquery")
 	}
-	s := Statement{Kind: Insert, Table: tableName(ins.Relation), Read: columnsInAll(ins.ReturningList)}
+	s := Statement{Kind: Insert, Table: tableName(ins.Relation), Read: columnsInAll(ins.ReturningList), Outputs: outputs(ins.ReturningList)}
 	for _, c := range ins.Cols {
 		s.Write = append(s.Write, c.GetResTarget().GetName())
 	}

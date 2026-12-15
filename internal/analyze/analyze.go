@@ -231,12 +231,20 @@ func (a *analyzer) isGuarded(read, write *trace.Access) bool {
 	return false
 }
 
-// wroteBefore reports whether the transaction changed the row before read r.
-// It then holds the row lock, so the read can't be outdated.
+// wroteBefore reports whether the transaction changed or inserted the row
+// before read r. It then holds the row lock, or nobody else sees the row yet,
+// so the read can't be outdated.
 func (a *analyzer) wroteBefore(t *trace.Trace, r int, write *trace.Access) bool {
 	return slices.ContainsFunc(t.Accesses[:r], func(earlier trace.Access) bool {
-		return earlier.Kind == sqlparse.Update && earlier.Txn == write.Txn && earlier.Table == write.Table &&
-			len(earlier.Keys) > 0 && maps.Equal(earlier.Keys, write.Keys)
+		if earlier.Txn != write.Txn || earlier.Table != write.Table {
+			return false
+		}
+		if earlier.Kind == sqlparse.Insert {
+			return slices.ContainsFunc(earlier.Inserted, func(row map[string]string) bool {
+				return a.sameKey(write.Table, row, write.Keys)
+			})
+		}
+		return earlier.Kind == sqlparse.Update && len(earlier.Keys) > 0 && maps.Equal(earlier.Keys, write.Keys)
 	})
 }
 
@@ -261,13 +269,14 @@ func (a *analyzer) sameRow(read, write *trace.Access) bool {
 	if known == nil {
 		known = read.Keys
 	}
-	for _, key := range a.schema.UniqueKeys(read.Table) {
-		if hasAll(write.Keys, key) && hasAll(known, key) &&
-			!slices.ContainsFunc(key, func(c string) bool { return known[c] != write.Keys[c] }) {
-			return true
-		}
-	}
-	return false
+	return a.sameKey(read.Table, known, write.Keys)
+}
+
+// sameKey reports whether both sets of values hold the same unique key.
+func (a *analyzer) sameKey(table string, x, y map[string]string) bool {
+	return slices.ContainsFunc(a.schema.UniqueKeys(table), func(key []string) bool {
+		return hasAll(x, key) && hasAll(y, key) && !slices.ContainsFunc(key, func(c string) bool { return x[c] != y[c] })
+	})
 }
 
 // isSingleRow reports whether the conditions of acc can match one row at most.

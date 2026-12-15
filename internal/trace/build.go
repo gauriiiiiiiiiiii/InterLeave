@@ -223,18 +223,26 @@ func newAccess(s sqlparse.Statement, r Record, isolation string) Access {
 	for _, row := range s.Inserted {
 		a.Inserted = append(a.Inserted, resolve(row, r.Params))
 	}
+	if len(a.Inserted) == 1 && r.Rows == 1 {
+		a.addOutputs(a.Inserted[0], r.Row) // e.g. the new ID, from RETURNING
+	}
 	if s.Kind == sqlparse.Select && r.ErrorCode == "" && !r.Suspended {
 		a.NotFound = r.Rows == 0 || s.ChecksExistence && isZero(r.Row)
 		if r.Rows == 1 && !s.ChecksExistence {
 			a.Row = maps.Clone(a.Keys)
-			for name, value := range r.Row {
-				if column := outputColumn(s, name); column != "" {
-					a.Row[column] = sqlparse.Canonical(value)
-				}
-			}
+			a.addOutputs(a.Row, r.Row)
 		}
 	}
 	return a
+}
+
+// addOutputs stores the columns of a result row under their table names.
+func (a *Access) addOutputs(values, result map[string]string) {
+	for name, value := range result {
+		if column := outputColumn(a.Statement, name); column != "" {
+			values[column] = sqlparse.Canonical(value)
+		}
+	}
 }
 
 // outputColumn maps a result column back to the table's column. Results of
