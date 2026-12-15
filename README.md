@@ -2,104 +2,79 @@
 
 **Find race conditions in your Postgres app, then prove them.**
 
-Two requests arrive at the same moment, both see that a coupon is unused, and the discount is given twice. Tests don't catch such bugs, because they depend on timing, and the timing is hard to repeat.
+[![CI](https://github.com/gauriiiiiiiiiiii/InterLeave/actions/workflows/ci.yml/badge.svg)](https://github.com/gauriiiiiiiiiiii/InterLeave/actions/workflows/ci.yml)
 
-Interleave is a proxy between your app and Postgres. It records the SQL of each API request, finds patterns that are unsafe when requests overlap, and then **proves** them: it replays two requests, pauses one of them at the worst moment, and checks whether a rule of your business was broken.
+Say your shop has a coupon that works once. Your code checks that it is unused, marks it as used, and gives the discount. Every test passes.
+
+Then a customer double-clicks. Two requests arrive together, both see "unused", and both get the discount. That is a race condition. It is hard to catch, because it only happens when the timing is just wrong, and by the time you look, the timing is fine again.
+
+Interleave makes the timing wrong on purpose.
+
+## What it does
+
+It sits between your app and Postgres and works in three steps:
+
+1. **Watch.** It records the SQL that each API request sends.
+2. **Suspect.** It looks for code that reads something, decides, and then writes, with nothing to protect the gap in between.
+3. **Prove.** It sends two real requests, pauses the first one right in that gap, and lets the second one run. Then it checks a rule that you wrote, such as "this coupon has at most one order".
+
+If the rule is broken, you get a report with the exact steps and a suggested fix:
 
 ```
 1. [CONFIRMED] Lost update in /v1/coupons/redeem
-   item:       coupons.used
    replayed:   rule broken in 5 of 5 runs
    what goes wrong:
      1. A: SELECT used, discount FROM coupons WHERE code = $1
-           (A decides based on this value)
      2. B: SELECT used, discount FROM coupons WHERE code = $1
-           (B sees the same value)
      3. B: UPDATE coupons SET used = true WHERE code = $1
-           (B finishes and commits)
      4. A: UPDATE coupons SET used = true WHERE code = $1
-           (A overwrites B's change without noticing it)
 ```
 
-## Quick start
+## Try it
 
-You need Docker.
+You only need Docker:
 
 ```
 ./demo/run.sh
 ```
 
-This runs a demo shop with six planted races and a fixed version of each. Interleave confirms all six races, shows that the six fixes hold, and writes `report.html`. The first build takes a few minutes. Clean up with `docker compose down -v`.
+This starts a small shop with six races planted on purpose, and a fixed version of each. Interleave proves all six, shows that the fixes hold, and writes `report.html` for you to open. The first build takes a few minutes. To clean up, run `docker compose down -v`.
 
-## What it finds
+## The races it finds
 
-| Race | Example | Usual fix |
+| Race | In plain words | Usual fix |
 | --- | --- | --- |
-| Lost update | Read a balance, then write a new one | `FOR UPDATE`, or check again in the `UPDATE` |
-| Scope bug | Read and write in different transactions | One transaction |
-| Insert race | "Is this name free?", then insert | Unique index |
-| Write skew | "Is another doctor on call?", then leave | `SERIALIZABLE` and retry |
+| Lost update | Two requests read the same value, and one overwrites the other | `FOR UPDATE`, or check again in the `UPDATE` |
+| Scope bug | The check and the write are in different transactions | Put them in one |
+| Insert race | "Is this name free?" Both hear yes, both insert | A unique index |
+| Write skew | Two doctors go off call, each trusting that the other stays | `SERIALIZABLE` and retry |
 
-It works on real apps, too. In [Redmine](https://www.redmine.org), without changing its code, Interleave confirmed two insert races in 5 of 5 runs each. See the [guide](docs/GUIDE.md#10-a-real-app-redmine), or run `./test/realapp/run.sh`.
+It is not only for toy apps. In [Redmine](https://www.redmine.org), an open-source project tracker, it proved two insert races without any change to Redmine's code.
 
-## Use it with your app
+## Use it on your app
 
-1. Add a comment with the route and the request ID to each query: `/*route='%2Fcoupons%2Fredeem',req='a81f'*/`. Take the ID from the `X-Request-ID` header. It must be different for each request. Rails can do this [by configuration](test/realapp/additional_environment.rb).
-2. Start the proxy, connect your app to port 6433, and send some traffic:
-   ```
-   interleave proxy --upstream localhost:5432 --events events.jsonl --control localhost:6434
-   ```
-3. Look for races:
-   ```
-   interleave analyze --database-url postgres://localhost/mydb
-   ```
-4. Describe two requests and a rule in `interleave.yaml` ([example](demo/buggyshop/interleave.yaml)), and prove them. This resets the database with your seed script, so only use a test database:
-   ```
-   interleave confirm --config interleave.yaml -o report.html
-   ```
-
-The [guide](docs/GUIDE.md#12-use-it-on-your-own-app) explains each step and all settings.
-
-### Install
-
-With Go 1.26 and a C compiler (the SQL parser is Postgres's own, in C), from a clone of this repository:
+Your app has to add a small comment to each query that says which request it belongs to. Then you run:
 
 ```
-go install ./cmd/interleave
+go install ./cmd/interleave      # from a clone; needs Go 1.26 and a C compiler
+
+interleave proxy --upstream localhost:5432 --events events.jsonl --control localhost:6434
+interleave analyze --database-url postgres://localhost/mydb
+interleave confirm --config interleave.yaml -o report.html
 ```
 
-Or build the Docker image with `docker build -t interleave .`
+**`confirm` resets the database before every run, so only use a test database.** The [guide](docs/GUIDE.md#12-use-it-on-your-own-app) goes through each step.
 
-## How it works
+## Good to know
 
-```
- your app ── SQL ──> proxy ── same bytes ──> Postgres
-                       │ copy
-                       ▼
-                 events.jsonl ──> analyze ──> report
-                                     │            ▲
-                                     ▼            │
-                                  confirm ────────┘
-                  sends two requests, and tells the proxy when to pause
-```
+- It is a tool for development and CI. Don't put it in front of a production database: there is no TLS between the app and the proxy, and recordings contain your data.
+- It can only find races in code that ran while it was watching.
+- It understands statements on one table. It skips joins and subqueries, and the report says how many.
 
-The proxy never changes the traffic and never waits for the recording. Analysis uses Postgres's own SQL parser and the unique indexes of your database. [docs/GUIDE.md](docs/GUIDE.md) explains the whole project in simple words.
+## Learn more
 
-## Limits
+[docs/GUIDE.md](docs/GUIDE.md) explains the whole project in simple words: how races happen, how each part of the code works, why it is built this way, [how it was tested](docs/GUIDE.md#9-how-we-know-that-it-works), and [what it can't do](docs/GUIDE.md#11-what-it-cant-do).
 
-- It is for development and CI, not for production. There is no TLS between the app and the proxy.
-- It only sees code that ran while it was recording.
-- It understands statements on a single table. Joins and subqueries are skipped, and the report says how many. In Redmine it understood 73% of the statements.
-- Recordings contain SQL parameters and single result rows. Use test data.
+To run the tests, use `go test ./...` with Docker running. CI runs them on Postgres 14 to 18.
 
-More in the [guide](docs/GUIDE.md#11-what-it-cant-do). It also says [what the proxy costs](docs/GUIDE.md#what-the-proxy-costs): roughly 0.1 to 0.3 ms per statement.
-
-## Development
-
-```
-go test ./...        # needs Docker; POSTGRES_IMAGE=postgres:14 selects another version
-./demo/run.sh        # the whole tool in containers
-./test/bench/run.sh  # the cost of the proxy
-```
-
-Tested with Postgres 14 to 18. Licensed under [MIT](LICENSE).
+Licensed under [MIT](LICENSE).

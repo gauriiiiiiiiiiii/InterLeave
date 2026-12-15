@@ -307,7 +307,7 @@ To find out whether B waits for A, it asks Postgres: `pg_blocking_pids(pid)` ret
 
 | Level | What is tested |
 | --- | --- |
-| Unit tests | Each package. For example 66 SQL statements for the parser, and 36 cases for the rules of the analyzer, both races and safe code. |
+| Unit tests | Each package. For example 66 SQL statements for the parser, and 40 cases for the rules of the analyzer, both races and safe code. |
 | Fuzzing | The Framer, the Tracker, the SQL parser and the tag parser get random input and must never crash. |
 | Real Postgres | Five ways in which a driver can send queries, errors, `COPY`, cancelled queries, 5 MB values. |
 | The whole tool | All six planted races are found, and nothing is reported for the fixed versions. All six are confirmed in 5 of 5 runs. No fixed version is. |
