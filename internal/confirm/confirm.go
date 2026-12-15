@@ -30,6 +30,13 @@ type confirmer struct {
 	log  func(format string, args ...any)
 }
 
+func newConfirmer(cfg Config, db *pgx.Conn, log func(string, ...any)) *confirmer {
+	// A redirect is the end of a request. The page behind it would run under the
+	// same request ID, and the gate could pause that instead.
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &confirmer{cfg: cfg, db: db, http: client, log: log}
+}
+
 // Run replays every scenario and adds the outcomes to the report. It returns
 // an error if the setup is wrong; a scenario that can't be forced is not an
 // error but an inconclusive outcome.
@@ -42,7 +49,7 @@ func Run(ctx context.Context, cfg Config, report *analyze.Report, log func(forma
 	if _, err := db.Exec(ctx, "SET lock_timeout = '10s'"); err != nil {
 		return err
 	}
-	c := &confirmer{cfg: cfg, db: db, http: &http.Client{}, log: log}
+	c := newConfirmer(cfg, db, log)
 	for _, s := range cfg.Scenarios {
 		if err := c.runScenario(ctx, s, report); err != nil {
 			return fmt.Errorf("scenario %q: %w", s.Name, err)
