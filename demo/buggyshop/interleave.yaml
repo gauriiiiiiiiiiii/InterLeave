@@ -1,0 +1,74 @@
+# Scenarios for interleave confirm. The defaults fit docker-compose.yml when
+# interleave runs on the host.
+target: ${SHOP_URL:-http://localhost:8090}
+database_url: ${DATABASE_URL:-postgres://shop:shop@localhost:15432/shop}
+control_url: ${CONTROL_URL:-http://localhost:6434}
+seed: seed.sql
+runs: 5
+
+scenarios:
+  # The buggy endpoints. The findings of the analysis say where to pause.
+  - name: one coupon, two orders
+    request_a: {path: /v1/coupons/redeem, body: {code: SAVE50, user_id: 1}}
+    request_b: {path: /v1/coupons/redeem, body: {code: SAVE50, user_id: 2}}
+    invariant: &coupon SELECT count(*) <= 1 FROM orders WHERE coupon_code = 'SAVE50'
+
+  # The receivers differ: with the same one, both balances lose the same
+  # transfer, and the sum would still be right.
+  - name: two transfers from one wallet
+    request_a: {path: /v1/wallet/transfer, body: {from: 1, to: 2, amount: 10}}
+    request_b: {path: /v1/wallet/transfer, body: {from: 1, to: 3, amount: 10}}
+    invariant: &wallet SELECT sum(balance) = 300 FROM wallets WHERE user_id IN (1, 2, 3)
+
+  - name: two buyers, one item in stock
+    request_a: {path: /v1/cart/checkout, body: {product_id: 1, user_id: 1}}
+    request_b: {path: /v1/cart/checkout, body: {product_id: 1, user_id: 2}}
+    invariant: &stock SELECT count(*) <= 1 FROM orders WHERE product_id = 1
+
+  - name: both doctors leave
+    request_a: {path: /v1/oncall/leave, body: {doctor_id: 1, shift_id: 1}}
+    request_b: {path: /v1/oncall/leave, body: {doctor_id: 2, shift_id: 1}}
+    invariant: &oncall SELECT count(*) >= 1 FROM doctors WHERE shift_id = 1 AND on_call
+
+  - name: two signups with one name
+    request_a: {path: /v1/signup, body: {username: gopher}}
+    invariant: SELECT count(*) <= 1 FROM users_v1 WHERE username = 'gopher'
+
+  - name: one order, two refunds
+    request_a: {path: /v1/refund, body: {order_id: 1}}
+    invariant: &refund SELECT balance <= 150 FROM wallets WHERE user_id = 1
+
+  # The fixed endpoints have no findings, so the scenarios name the statement.
+  - name: one coupon, two orders (fixed)
+    request_a: {path: /v2/coupons/redeem, body: {code: SAVE50, user_id: 1}}
+    request_b: {path: /v2/coupons/redeem, body: {code: SAVE50, user_id: 2}}
+    pause_after: UPDATE coupons SET used = true WHERE code = $1 AND used = false RETURNING discount
+    invariant: *coupon
+
+  - name: two transfers from one wallet (fixed)
+    request_a: {path: /v2/wallet/transfer, body: {from: 1, to: 2, amount: 10}}
+    request_b: {path: /v2/wallet/transfer, body: {from: 1, to: 3, amount: 10}}
+    pause_after: SELECT user_id, balance FROM wallets WHERE user_id IN ($1, $2) ORDER BY user_id FOR UPDATE
+    invariant: *wallet
+
+  - name: two buyers, one item in stock (fixed)
+    request_a: {path: /v2/cart/checkout, body: {product_id: 1, user_id: 1}}
+    request_b: {path: /v2/cart/checkout, body: {product_id: 1, user_id: 2}}
+    pause_after: UPDATE products SET stock = stock - 1 WHERE id = $1 AND stock > 0
+    invariant: *stock
+
+  - name: both doctors leave (fixed)
+    request_a: {path: /v2/oncall/leave, body: {doctor_id: 1, shift_id: 1}}
+    request_b: {path: /v2/oncall/leave, body: {doctor_id: 2, shift_id: 1}}
+    pause_after: SELECT count(*) FROM doctors WHERE shift_id = $1 AND on_call
+    invariant: *oncall
+
+  - name: two signups with one name (fixed)
+    request_a: {path: /v2/signup, body: {username: gopher}}
+    pause_after: SELECT count(*) FROM users_v2 WHERE username = $1
+    invariant: SELECT count(*) <= 1 FROM users_v2 WHERE username = 'gopher'
+
+  - name: one order, two refunds (fixed)
+    request_a: {path: /v2/refund, body: {order_id: 1}}
+    pause_after: SELECT user_id, amount, refunded FROM orders WHERE id = $1 FOR UPDATE
+    invariant: *refund

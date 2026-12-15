@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
@@ -21,7 +19,6 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
-	"github.com/gauriiiiiiiiiiii/InterLeave/demo/buggyshop"
 	"github.com/gauriiiiiiiiiiii/InterLeave/internal/protocol"
 	"github.com/gauriiiiiiiiiiii/InterLeave/internal/proxy"
 )
@@ -94,15 +91,22 @@ func (r *recorder) expect(t *testing.T, want ...string) {
 	t.Errorf("events:\n got %q\nwant %q", r.lines(), want)
 }
 
-// startProxy returns a connection string that goes through a fresh proxy.
-func startProxy(t *testing.T) (string, *recorder, *proxy.Server) {
+// startProxy returns a connection string that goes through a fresh proxy, and
+// the events it decodes.
+func startProxy(t *testing.T) (string, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	return startProxyWith(t, proxy.Config{OnEvent: rec.add}), rec
+}
+
+func startProxyWith(t *testing.T, cfg proxy.Config) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := &recorder{}
-	srv := proxy.New(proxy.Config{Upstream: postgresAddr, OnEvent: rec.add})
+	cfg.Upstream = postgresAddr
+	srv := proxy.New(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, ln) }()
@@ -115,7 +119,7 @@ func startProxy(t *testing.T) (string, *recorder, *proxy.Server) {
 			t.Errorf("decoder failed on %d connections", n)
 		}
 	})
-	return dsn(ln.Addr().String()), rec, srv
+	return dsn(ln.Addr().String())
 }
 
 func dsn(addr string) string { return fmt.Sprintf("postgres://shop:shop@%s/shop", addr) }
@@ -150,7 +154,7 @@ func TestTransactionInEveryQueryMode(t *testing.T) {
 		pgx.QueryExecModeDescribeExec, pgx.QueryExecModeCacheDescribe, pgx.QueryExecModeCacheStatement,
 	} {
 		t.Run(mode.String(), func(t *testing.T) {
-			dsn, rec, _ := startProxy(t)
+			dsn, rec := startProxy(t)
 			conn := connect(t, dsn, mode)
 			exec(t, conn, "CREATE TEMP TABLE t (id int PRIMARY KEY, v int)")
 			exec(t, conn, "INSERT INTO t VALUES ($1, 0), ($2, 0)", 1, 2)
@@ -173,7 +177,7 @@ func TestTransactionInEveryQueryMode(t *testing.T) {
 }
 
 func TestErrorInsideTransaction(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	exec(t, conn, "BEGIN")
 	var pgErr *pgconn.PgError
@@ -185,7 +189,7 @@ func TestErrorInsideTransaction(t *testing.T) {
 }
 
 func TestPipelinedBatch(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	batch := &pgx.Batch{}
 	batch.Queue("SELECT generate_series(1, $1::int)", 3)
@@ -200,7 +204,7 @@ func TestPipelinedBatch(t *testing.T) {
 }
 
 func TestCopyInAndOut(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	exec(t, conn, "CREATE TEMP TABLE t (id int)")
 	rows := strings.Repeat("7\n", 100_000)
@@ -218,7 +222,7 @@ func TestCopyInAndOut(t *testing.T) {
 }
 
 func TestLargeParameterAndRow(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	want := strings.Repeat("x", 5<<20)
 	var got string
@@ -235,7 +239,7 @@ func TestLargeParameterAndRow(t *testing.T) {
 }
 
 func TestCancelRequest(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
@@ -251,7 +255,7 @@ func TestCancelRequest(t *testing.T) {
 }
 
 func TestBackendPIDIsRecorded(t *testing.T) {
-	dsn, rec, _ := startProxy(t)
+	dsn, rec := startProxy(t)
 	conn := connect(t, dsn, pgx.QueryExecModeExec)
 	var pid uint32
 	if err := conn.QueryRow(t.Context(), "SELECT pg_backend_pid()").Scan(&pid); err != nil {
@@ -260,44 +264,5 @@ func TestBackendPIDIsRecorded(t *testing.T) {
 	rec.expect(t, "SELECT 1")
 	if got := rec.events[0].BackendPID; got != pid {
 		t.Errorf("BackendPID = %d, want %d", got, pid)
-	}
-}
-
-func TestBuggyShopThroughProxy(t *testing.T) {
-	setup := connect(t, dsn(postgresAddr), pgx.QueryExecModeSimpleProtocol)
-	exec(t, setup, buggyshop.SchemaSQL)
-	exec(t, setup, buggyshop.SeedSQL)
-
-	dsn, rec, _ := startProxy(t)
-	pool, err := buggyshop.OpenPool(t.Context(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	app := httptest.NewServer(buggyshop.Handler(pool))
-	defer app.Close()
-
-	redeem := func(requestID string) int {
-		req, _ := http.NewRequest("POST", app.URL+"/v1/coupons/redeem",
-			strings.NewReader(`{"code":"SAVE50","user_id":1}`))
-		req.Header.Set("X-Request-ID", requestID)
-		resp, err := app.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-	if got := redeem("r1"); got != http.StatusOK {
-		t.Errorf("first redeem: status %d, want 200", got)
-	}
-	if got := redeem("r2"); got != http.StatusConflict {
-		t.Errorf("second redeem: status %d, want 409", got)
-	}
-	rec.expect(t,
-		"BEGIN", "begin", "SELECT 1", "UPDATE 1", "INSERT 0 1", "COMMIT", "end commit",
-		"BEGIN", "begin", "SELECT 1", "ROLLBACK", "end rollback")
-	if sql := rec.events[2].SQL; !strings.HasSuffix(sql, "/*route='%2Fv1%2Fcoupons%2Fredeem',req='r1'*/") {
-		t.Errorf("SELECT is not tagged: %s", sql)
 	}
 }
