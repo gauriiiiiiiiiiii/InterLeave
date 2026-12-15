@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interleave report</title>
+<style>
+:root { color-scheme: light dark; --text: #1d2129; --dim: #5c6370; --back: #fff; --card: #f6f7f9; --line: #d9dce1;
+  --bad: #b42318; --warn: #8a5a00; --good: #1a7f4b; --a: #1f5fbf; --b: #8b3fb0; }
+@media (prefers-color-scheme: dark) { :root { --text: #e6e8eb; --dim: #a0a7b4; --back: #15171b; --card: #1e2127; --line: #343943;
+  --bad: #ff8a7d; --warn: #e9b44c; --good: #5fd097; --a: #8ab4ff; --b: #d8a1f2; } }
+body { font: 16px/1.5 system-ui, sans-serif; color: var(--text); background: var(--back); max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.6rem; margin: 0 0 .25rem; } h2 { font-size: 1.15rem; margin: 0; } h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
+code { font: .875rem/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dim { color: var(--dim); }
+article { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
+header { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: baseline; }
+.status { font-weight: 600; } .confirmed { color: var(--bad); } .potential, .inconclusive { color: var(--warn); } .safe, .not_reproduced { color: var(--good); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .15rem 1rem; margin: .75rem 0; } dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
+table { border-collapse: collapse; width: 100%; } td, th { text-align: left; vertical-align: top; padding: .4rem .75rem .4rem 0; border-top: 1px solid var(--line); }
+.steps th:first-child { width: 5rem; }
+.A { color: var(--a); font-weight: 600; } .B { color: var(--b); font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Interleave report</h1>
+<p><strong>2 findings: 1 confirmed, 1 potential.</strong><br><span class="dim">Based on 3 requests to 2 endpoints. Understood 7 of 8 SQL statements (87.5%).</span></p>
+<p class="dim">Note: statements not understood were skipped: join (1)</p>
+<p class="dim">Note: the proxy lost traffic 1 time, so some requests are incomplete</p>
+
+<article id="lost-update-1">
+<header><h2>Lost update in <code>/redeem</code></h2><span class="status confirmed">confirmed</span></header>
+<dl>
+<dt>Item</dt><dd><code>coupons.used</code></dd>
+<dt>Races with</dt><dd>/redeem, /reset</dd>
+<dt>Seen in</dt><dd>2 of 2 requests, confidence high</dd>
+<dt>Replayed</dt><dd>rule broken in 1 of 2 runs (timed out)</dd>
+<dt>Rule</dt><dd><code>SELECT count(*) &lt;= 1 FROM orders</code></dd>
+</dl>
+<h3>What goes wrong</h3>
+<table class="steps">
+<tr><th>Request</th><th>Statement</th></tr>
+<tr><td class="A">A</td><td><code>SELECT used
+  FROM coupons</code><br><span class="dim">A looks</span></td></tr>
+<tr><td class="B">B</td><td><code>UPDATE coupons SET used = true</code></td></tr>
+</table>
+<h3>Fix</h3>
+<p>Add FOR UPDATE.</p>
+</article>
+<article id="insert-race-2">
+<header><h2>Insert race in <code>/signup</code></h2><span class="status potential">potential</span></header>
+<dl>
+<dt>Item</dt><dd><code>users.name</code></dd>
+<dt>Races with</dt><dd>/signup</dd>
+<dt>Seen in</dt><dd>1 of 1 requests, confidence low</dd>
+</dl>
+<h3>What goes wrong</h3>
+<table class="steps">
+<tr><th>Request</th><th>Statement</th></tr>
+<tr><td class="A">A</td><td><code>SELECT &#39;&lt;script&gt;alert(1)&lt;/script&gt;&#39;</code></td></tr>
+</table>
+<h3>Fix</h3>
+<p>Create a unique index.</p>
+</article>
+
+<h2>Other scenarios</h2>
+<table>
+<tr><th>Scenario</th><th>Result</th><th>Details</th></tr>
+<tr><td>coupon v2</td><td><span class="status safe">safe</span></td><td>rule broken in 0 of 1 runs, request B had to wait for a lock in 1</td></tr>
+</table>
+
+<h2>Endpoints</h2>
+<table>
+<tr><th>Endpoint</th><th>Requests</th></tr>
+<tr><td><code>/redeem</code></td><td>2</td></tr>
+<tr><td><code>/signup</code></td><td>1</td></tr>
+</table>
+</body>
+</html>
