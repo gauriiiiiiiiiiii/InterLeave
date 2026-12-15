@@ -22,6 +22,9 @@ This resets the database with the seed script from the config before every run
 and sends real requests to the app. Only use it with a test database.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := out.check(); err != nil {
+				return err
+			}
 			cfg, err := confirm.Load(config)
 			if err != nil {
 				return err

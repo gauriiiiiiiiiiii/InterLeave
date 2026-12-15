@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -89,6 +90,21 @@ func (out *output) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&out.file, "output", "o", "", "write the report to this file")
 }
 
+// check finds mistakes before the work starts, without touching an old report.
+func (out *output) check() error {
+	if out.format != "" && !slices.Contains(report.Formats, out.format) {
+		return fmt.Errorf("unknown format %q, want one of %s", out.format, strings.Join(report.Formats, ", "))
+	}
+	if out.file == "" {
+		return nil
+	}
+	file, err := os.OpenFile(out.file, os.O_CREATE|os.O_WRONLY, 0o666)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
 func (out *output) write(stdout io.Writer, r analyze.Report) error {
 	format := cmp.Or(out.format, formatOf(out.file), "text")
 	if out.file == "" {
@@ -122,6 +138,9 @@ func analyzeCommand() *cobra.Command {
 		Short: "Find possible races in recorded traffic",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := out.check(); err != nil {
+				return err
+			}
 			r, err := in.analyze(cmd.Context())
 			if err != nil {
 				return err
