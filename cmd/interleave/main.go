@@ -18,7 +18,7 @@ func main() {
 		Short:        "Find race conditions in your Postgres app, then prove them",
 		SilenceUsage: true,
 	}
-	root.AddCommand(proxyCommand())
+	root.AddCommand(proxyCommand(), analyzeCommand(), confirmCommand(), reportCommand())
 	if root.ExecuteContext(ctx) != nil { // cobra has printed the error
 		os.Exit(1)
 	}

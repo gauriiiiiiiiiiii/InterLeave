@@ -1,0 +1,51 @@
+package main
+
+import (
+	"fmt"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gauriiiiiiiiiiii/InterLeave/internal/confirm"
+)
+
+func confirmCommand() *cobra.Command {
+	var in input
+	var out output
+	var config string
+	var runs int
+	cmd := &cobra.Command{
+		Use:   "confirm",
+		Short: "Prove races by replaying two requests with forced timing",
+		Long: `Prove races by replaying two requests with forced timing.
+
+This resets the database with the seed script from the config before every run
+and sends real requests to the app. Only use it with a test database.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := confirm.Load(config)
+			if err != nil {
+				return err
+			}
+			if runs > 0 {
+				cfg.Runs = runs
+			}
+			if in.databaseURL == "" && in.schemaFile == "" {
+				in.databaseURL = cfg.DatabaseURL
+			}
+			r, err := in.analyze(cmd.Context())
+			if err != nil {
+				return err
+			}
+			progress := func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) }
+			if err := confirm.Run(cmd.Context(), cfg, &r, progress); err != nil {
+				return err
+			}
+			return out.write(cmd.OutOrStdout(), r)
+		},
+	}
+	cmd.Flags().StringVar(&config, "config", "interleave.yaml", "scenarios to replay")
+	cmd.Flags().IntVar(&runs, "runs", 0, "runs per scenario (default: from the config)")
+	in.addFlags(cmd)
+	out.addFlags(cmd)
+	return cmd
+}
