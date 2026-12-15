@@ -1,0 +1,26 @@
+2 findings: 1 confirmed, 1 potential.
+Based on 3 requests to 2 endpoints. Understood 7 of 8 SQL statements (87.5%).
+Note: statements not understood were skipped: join (1)
+Note: the proxy lost traffic 1 time, so some requests are incomplete
+
+1. [CONFIRMED] Lost update in /redeem
+   item:       coupons.used
+   races with: /redeem, /reset
+   seen in:    2 of 2 requests, confidence high, id lost-update-1
+   replayed:   rule broken in 1 of 2 runs (timed out)
+   what goes wrong:
+     1. A: SELECT used FROM coupons
+           (A looks)
+     2. B: UPDATE coupons SET used = true
+   fix: Add FOR UPDATE.
+
+2. [POTENTIAL] Insert race in /signup
+   item:       users.name
+   races with: /signup
+   seen in:    1 of 1 requests, confidence low, id insert-race-2
+   what goes wrong:
+     1. A: SELECT '<script>alert(1)</script>'
+   fix: Create a unique index.
+
+Other scenarios
+  [SAFE] coupon v2: rule broken in 0 of 1 runs, request B had to wait for a lock in 1

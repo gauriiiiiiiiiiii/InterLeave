@@ -1,0 +1,89 @@
+# Runs when a version tag is pushed. The SQL parser is C code, so each
+# platform builds natively instead of cross-compiling.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/interleave
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push the image
+        run: |
+          docker build --target interleave --build-arg VERSION="$GITHUB_REF_NAME" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.licenses=MIT \
+            -t "$IMAGE:$GITHUB_REF_NAME-${{ matrix.arch }}" .
+          docker run --rm "$IMAGE:$GITHUB_REF_NAME-${{ matrix.arch }}" --version
+          docker push "$IMAGE:$GITHUB_REF_NAME-${{ matrix.arch }}"
+      - name: Take the binary out of the image
+        run: |
+          id=$(docker create "$IMAGE:$GITHUB_REF_NAME-${{ matrix.arch }}")
+          docker cp "$id:/usr/local/bin/interleave" .
+          tar czf interleave-linux-${{ matrix.arch }}.tar.gz interleave LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: interleave-*.tar.gz
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: {go-version-file: go.mod}
+      - run: |
+          go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o interleave ./cmd/interleave
+          ./interleave --version
+          tar czf interleave-macos-arm64.tar.gz interleave LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: interleave-*.tar.gz
+
+  publish:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: One image name for both platforms
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:latest" \
+            "$IMAGE:$GITHUB_REF_NAME-amd64" "$IMAGE:$GITHUB_REF_NAME-arm64"
+      - uses: actions/download-artifact@v8
+        with: {path: dist, merge-multiple: true}
+      - name: Create the release
+        run: |
+          (cd dist && sha256sum -- *.tar.gz >checksums.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

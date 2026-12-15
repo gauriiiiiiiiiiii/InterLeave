@@ -33,7 +33,8 @@ type Framer struct {
 }
 
 // NewFramer keeps at most maxBody bytes of each body. Message types for which
-// skip returns true are stepped over without being copied. skip may be nil.
+// skip returns true are stepped over without being copied. skip is called once
+// per message, in order, and may be nil.
 func NewFramer(maxBody int, skip func(typ byte) bool, emit func(Message)) *Framer {
 	return &Framer{maxBody: maxBody, skip: skip, emit: emit}
 }

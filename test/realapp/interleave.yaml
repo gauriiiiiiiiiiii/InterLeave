@@ -1,0 +1,24 @@
+# Two races that interleave analyze finds in Redmine. Both tables have a
+# uniqueness check in the Rails model but no unique index behind it.
+target: http://redmine:3000
+database_url: postgres://redmine@postgres:5432/redmine
+control_url: http://proxy:6434
+seed: reset.sql
+runs: 5
+
+scenarios:
+  - name: the same user watches an issue twice
+    finding: insert-race-e27e05af
+    request_a:
+      path: /issues/1/watchers.json
+      headers: &admin {Authorization: "${ADMIN_AUTH}"} # set by run.sh
+      body: {user_id: 1}
+    invariant: SELECT count(*) <= 1 FROM watchers WHERE watchable_type = 'Issue' AND watchable_id = 1 AND user_id = 1
+
+  - name: two versions with one name
+    finding: insert-race-812f5ae6
+    request_a:
+      path: /projects/p1/versions.json
+      headers: *admin
+      body: {version: {name: race}}
+    invariant: SELECT count(*) <= 1 FROM versions WHERE name = 'race' AND project_id = (SELECT id FROM projects WHERE identifier = 'p1')

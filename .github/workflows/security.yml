@@ -1,0 +1,18 @@
+# Separate from the tests: a new advisory can make it fail without any change here.
+name: Security
+on:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: {go-version-file: go.mod}
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...

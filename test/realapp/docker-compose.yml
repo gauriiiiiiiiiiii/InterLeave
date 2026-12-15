@@ -1,0 +1,52 @@
+# Redmine, an open-source project tracker built with Rails, behind the proxy.
+name: interleave-realapp
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: redmine
+      POSTGRES_HOST_AUTH_METHOD: trust # no password: only this network reaches it
+      POSTGRES_DB: redmine
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U redmine
+      interval: 1s
+      retries: 30
+
+  proxy:
+    build: {context: ../.., target: interleave}
+    image: interleave
+    command: proxy --listen :6433 --upstream postgres:5432 --control :6434 --events events.jsonl --quiet
+    volumes: [data:/data]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  redmine:
+    image: redmine:6.1.7
+    environment:
+      REDMINE_DB_POSTGRES: proxy
+      REDMINE_DB_PORT: "6433"
+      REDMINE_DB_USERNAME: redmine
+      REDMINE_DB_DATABASE: redmine
+      SECRET_KEY_BASE: only-for-this-test
+    volumes:
+      - ./additional_environment.rb:/tags.rb:ro
+    entrypoint: sh -c "cp /tags.rb config/additional_environment.rb && exec /docker-entrypoint.sh rails server -b 0.0.0.0"
+    ports: ["127.0.0.1:8091:3000"]
+    depends_on: [proxy]
+    healthcheck:
+      test: ruby -rnet/http -e 'exit Net::HTTP.get_response(URI("http://localhost:3000/")).code == "200"'
+      interval: 2s
+      retries: 90
+
+  interleave:
+    image: interleave
+    profiles: [tools]
+    environment:
+      ADMIN_AUTH: ${ADMIN_AUTH:-}
+    volumes:
+      - data:/data
+      - .:/realapp:ro
+    depends_on: [proxy]
+
+volumes:
+  data:

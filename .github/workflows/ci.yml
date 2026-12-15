@@ -1,0 +1,37 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: {go-version-file: go.mod}
+      - name: Format and vet
+        run: test -z "$(gofmt -l .)" && go vet ./...
+      - name: Test
+        run: go test -race ./...
+        env:
+          POSTGRES_IMAGE: postgres:${{ matrix.postgres }}
+
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./demo/run.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: report
+          path: report.html

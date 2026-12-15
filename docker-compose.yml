@@ -1,7 +1,7 @@
-# Demo setup: the shop talks to Postgres only through the proxy.
+# Demo setup: the shop talks to Postgres only through the proxy. See README.md.
 services:
   postgres:
-    image: postgres:16
+    image: ${POSTGRES_IMAGE:-postgres:16}
     environment:
       POSTGRES_USER: shop
       POSTGRES_PASSWORD: shop
@@ -9,6 +9,7 @@ services:
     volumes:
       - ./demo/buggyshop/schema.sql:/docker-entrypoint-initdb.d/1-schema.sql:ro
       - ./demo/buggyshop/seed.sql:/docker-entrypoint-initdb.d/2-seed.sql:ro
+    ports: ["127.0.0.1:15432:5432"]
     healthcheck:
       # TCP, because the server that runs the init scripts only has a socket.
       test: pg_isready -h 127.0.0.1 -U shop
@@ -17,27 +18,56 @@ services:
 
   proxy:
     build: {context: ., target: interleave}
-    command: proxy --listen :6433 --upstream postgres:5432
-    ports: ["127.0.0.1:6433:6433"]
+    image: interleave
+    command: proxy --listen :6433 --upstream postgres:5432 --control :6434 --events events.jsonl
+    volumes: [data:/data]
+    ports: ["127.0.0.1:6433:6433", "127.0.0.1:6434:6434"]
     depends_on:
       postgres: {condition: service_healthy}
 
   shop:
     build: {context: ., target: buggyshop}
+    image: interleave-buggyshop
     environment:
       DATABASE_URL: postgres://shop:shop@proxy:6433/shop
     ports: ["127.0.0.1:8090:8080"]
     depends_on: [proxy]
 
+  # docker compose run --rm loadgen
+  loadgen:
+    image: interleave-buggyshop
+    profiles: [tools]
+    command: loadgen -url http://shop:8080
+    environment:
+      DATABASE_URL: postgres://shop:shop@postgres:5432/shop
+    depends_on: [shop]
+
+  # docker compose run --rm interleave analyze ...
+  interleave:
+    image: interleave
+    profiles: [tools]
+    command: confirm --config /shop/interleave.yaml
+    environment:
+      SHOP_URL: http://shop:8080
+      DATABASE_URL: postgres://shop:shop@postgres:5432/shop
+      CONTROL_URL: http://proxy:6434
+    volumes:
+      - data:/data
+      - ./demo/buggyshop:/shop:ro
+    depends_on: [shop]
+
   # docker compose run --rm pgbench
   pgbench:
-    image: postgres:16
-    profiles: [bench]
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    profiles: [tools]
     environment:
-      PGHOST: proxy
-      PGPORT: "6433"
+      PGHOST: ${PGBENCH_HOST:-proxy}
+      PGPORT: ${PGBENCH_PORT:-6433}
       PGUSER: shop
       PGPASSWORD: shop
       PGDATABASE: shop
     command: bash -c "pgbench -i -s 1 && for m in simple extended prepared; do pgbench -M $$m -c 8 -j 4 -T 10 || exit 1; done"
     depends_on: [proxy]
+
+volumes:
+  data:
