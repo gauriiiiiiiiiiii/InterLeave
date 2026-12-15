@@ -20,25 +20,32 @@ const (
 
 // Event is one thing that happened on a connection.
 type Event struct {
-	Kind       EventKind
-	BackendPID uint32
+	Kind       EventKind `json:"kind"`
+	BackendPID uint32    `json:"pid"`
 	// Txn numbers the transactions of a connection from 1, including the
 	// implicit one around each autocommit statement or pipeline.
-	Txn int64
+	Txn int64 `json:"txn"`
 
 	// Set for statements.
-	SQL          string // empty if unknown
-	Part         int    // position within a multi-statement simple query
-	Tag          string // e.g. "UPDATE 1"
-	Rows         int64
-	Suspended    bool // row limit reached, more rows may be fetched later
-	ErrorCode    string
-	ErrorMessage string
-	Start        time.Time
-	Duration     time.Duration
+	SQL    string  `json:"sql,omitempty"`  // empty if unknown
+	Part   int     `json:"part,omitempty"` // position within a multi-statement simple query
+	Params []Value `json:"params,omitempty"`
+	// Reused means the statement was prepared for an earlier execution, so a
+	// request tag in its SQL may belong to another request.
+	Reused bool   `json:"reused,omitempty"`
+	Tag    string `json:"tag,omitempty"` // e.g. "UPDATE 1"
+	Rows   int64  `json:"rows"`
+	// Row holds the result if it was a single row. Long values and types we
+	// can't decode are left out.
+	Row          map[string]string `json:"row,omitempty"`
+	Suspended    bool              `json:"suspended,omitempty"` // row limit reached, more rows may be fetched later
+	ErrorCode    string            `json:"error,omitempty"`
+	ErrorMessage string            `json:"error_message,omitempty"`
+	Start        time.Time         `json:"start,omitzero"`
+	Duration     time.Duration     `json:"duration_ns,omitempty"`
 
 	// Set for txn_end: commit, rollback, disconnect or unknown.
-	Outcome string
+	Outcome string `json:"outcome,omitempty"`
 }
 
 type opKind int
@@ -53,12 +60,37 @@ const (
 	opQuery
 )
 
+type column struct {
+	name string
+	typ  uint32
+}
+
+// prepared is a statement created by Parse.
+type prepared struct {
+	sql        string
+	paramTypes []uint32
+	columns    []column
+	uses       int
+}
+
+// portal is a prepared statement bound to parameter values.
+type portal struct {
+	stmt          *prepared
+	params        []Value
+	resultFormats []int16
+	reused        bool
+}
+
 // op is a client message whose response has not arrived yet.
 type op struct {
-	kind  opKind
-	sql   string
-	part  int
-	start time.Time
+	kind    opKind
+	sql     string
+	portal  portal    // for execute
+	stmt    *prepared // for describe
+	columns []column  // for query: the current result
+	row     map[string]string
+	part    int
+	start   time.Time
 }
 
 // Tracker matches server responses to client messages. Postgres answers
@@ -68,8 +100,8 @@ type Tracker struct {
 	emit       func(Event)
 	pid        uint32
 	pending    []op
-	statements map[string]string // prepared statement name -> SQL
-	portals    map[string]string // portal name -> SQL
+	statements map[string]*prepared
+	portals    map[string]portal
 	copyingIn  bool
 	lost       bool // a message was dropped; wait for a quiet point
 
@@ -79,38 +111,37 @@ type Tracker struct {
 }
 
 func NewTracker(emit func(Event)) *Tracker {
-	return &Tracker{emit: emit, statements: map[string]string{}, portals: map[string]string{}}
+	return &Tracker{emit: emit, statements: map[string]*prepared{}, portals: map[string]portal{}}
 }
 
 // Client handles a message sent by the application.
 func (t *Tracker) Client(m Message, at time.Time) {
 	switch m.Type {
 	case 'Q':
-		t.push(opQuery, decodeQuery(m), at)
+		t.push(op{kind: opQuery, sql: decodeQuery(m), start: at})
 	case 'F': // function call: ends with ReadyForQuery like a simple query
-		t.push(opQuery, "", at)
+		t.push(op{kind: opQuery, start: at})
 	case 'P':
-		name, sql := decodeParse(m)
-		t.statements[name] = sql
-		t.push(opParse, sql, at)
+		name, stmt := decodeParse(m)
+		t.statements[name] = stmt
+		t.push(op{kind: opParse, sql: stmt.sql, start: at})
 	case 'B':
-		// Only the two names are needed, and a Bind with large parameters
-		// arrives truncated, so pgproto3 could not decode it.
-		portal, rest := cutString(m.Body)
-		statement, _ := cutString(rest)
-		t.portals[portal] = t.statements[statement]
-		t.push(opBind, t.portals[portal], at)
+		name, p := t.bind(m)
+		t.portals[name] = p
+		t.push(op{kind: opBind, sql: p.stmt.sql, start: at})
 	case 'D':
-		t.push(opDescribe, t.lookup(m.Body), at)
+		stmt := t.describeTarget(m.Body)
+		t.push(op{kind: opDescribe, sql: stmt.sql, stmt: stmt, start: at})
 	case 'E':
-		portal, _ := cutString(m.Body)
-		t.push(opExecute, t.portals[portal], at)
+		name, _ := cutString(m.Body)
+		p := t.portal(name)
+		t.push(op{kind: opExecute, sql: p.stmt.sql, portal: p, start: at})
 	case 'C':
 		t.closeObject(m.Body)
-		t.push(opClose, "", at)
+		t.push(op{kind: opClose, start: at})
 	case 'S':
 		if !t.copyingIn { // the server ignores Sync during COPY FROM STDIN
-			t.push(opSync, "", at)
+			t.push(op{kind: opSync, start: at})
 		}
 	case 'c', 'f': // CopyDone, CopyFail
 		t.copyingIn = false
@@ -139,14 +170,26 @@ func (t *Tracker) Server(m Message, at time.Time, quiet bool) {
 		t.popIf(opBind)
 	case '3':
 		t.popIf(opClose)
-	case 'T', 'n':
+	case 't':
+		if types := decodeParameterTypes(m); head.kind == opDescribe && types != nil {
+			head.stmt.paramTypes = types
+		}
+	case 'n':
 		t.popIf(opDescribe)
+	case 'T':
+		t.describeResult(m)
+	case 'D':
+		t.firstRow(m)
 	case 'G':
 		t.beginCopyIn()
 	case 'C':
 		tag := string(bytes.TrimRight(m.Body, "\x00"))
 		t.lastTag = tag
-		t.complete(head, at, Event{Tag: tag, Rows: pgconn.NewCommandTag(tag).RowsAffected()})
+		e := Event{Tag: tag, Rows: pgconn.NewCommandTag(tag).RowsAffected()}
+		if e.Rows == 1 {
+			e.Row = head.row
+		}
+		t.complete(head, at, e)
 	case 's':
 		t.complete(head, at, Event{Suspended: true})
 	case 'I':
@@ -210,9 +253,7 @@ func outcome(tag string) string {
 	return "unknown"
 }
 
-func (t *Tracker) push(kind opKind, sql string, at time.Time) {
-	t.pending = append(t.pending, op{kind: kind, sql: sql, start: at})
-}
+func (t *Tracker) push(o op) { t.pending = append(t.pending, o) }
 
 func (t *Tracker) popIf(kind opKind) {
 	if t.pending[0].kind == kind {
@@ -241,8 +282,9 @@ func (t *Tracker) complete(head op, at time.Time, e Event) {
 		t.pending = t.pending[1:]
 		return
 	}
-	t.pending[0].part++
-	t.pending[0].start = at
+	next := &t.pending[0]
+	next.part++
+	next.start, next.columns, next.row = at, nil, nil
 }
 
 func (t *Tracker) fail(head op, m Message, at time.Time) {
@@ -264,6 +306,7 @@ func (t *Tracker) fail(head op, m Message, at time.Time) {
 func (t *Tracker) emitStatement(o op, at time.Time, e Event) {
 	e.Kind, e.SQL, e.Part = KindStatement, o.sql, o.part
 	e.Start, e.Duration = o.start, at.Sub(o.start)
+	e.Params, e.Reused = o.portal.params, o.portal.reused
 	t.emitEvent(e)
 }
 
@@ -288,16 +331,74 @@ func (t *Tracker) beginCopyIn() {
 	t.pending = kept
 }
 
-// lookup resolves the target of a Describe or Close: 'S' + name or 'P' + name.
-func (t *Tracker) lookup(body []byte) string {
+func (t *Tracker) portal(name string) portal {
+	if p, ok := t.portals[name]; ok {
+		return p
+	}
+	return portal{stmt: &prepared{}} // created by a message we missed
+}
+
+func (t *Tracker) statement(name string) *prepared {
+	if s, ok := t.statements[name]; ok {
+		return s
+	}
+	return &prepared{}
+}
+
+// describeTarget resolves a Describe body: 'S' + statement or 'P' + portal.
+func (t *Tracker) describeTarget(body []byte) *prepared {
 	if len(body) == 0 {
-		return ""
+		return &prepared{}
 	}
 	name, _ := cutString(body[1:])
 	if body[0] == 'S' {
-		return t.statements[name]
+		return t.statement(name)
 	}
-	return t.portals[name]
+	return t.portal(name).stmt
+}
+
+// bind reads a Bind message. One with large parameters arrives truncated and
+// can't be decoded, but its two leading names are always readable.
+func (t *Tracker) bind(m Message) (name string, p portal) {
+	name, rest := cutString(m.Body)
+	statement, _ := cutString(rest)
+	p.stmt = t.statement(statement)
+	p.reused = p.stmt.uses > 0
+	p.stmt.uses++
+
+	var b pgproto3.Bind
+	if m.Truncated || b.Decode(m.Body) != nil {
+		return name, p
+	}
+	p.resultFormats = b.ResultFormatCodes
+	for i, raw := range b.Parameters {
+		p.params = append(p.params, decodeValue(typeAt(p.stmt.paramTypes, i), formatAt(b.ParameterFormatCodes, i), raw))
+	}
+	return name, p
+}
+
+// describeResult remembers the columns of a result, which arrive either for a
+// Describe or at the start of each result of a simple query.
+func (t *Tracker) describeResult(m Message) {
+	columns := decodeColumns(m)
+	switch head := &t.pending[0]; head.kind {
+	case opDescribe:
+		head.stmt.columns = columns
+		t.pending = t.pending[1:]
+	case opQuery:
+		head.columns = columns
+	}
+}
+
+func (t *Tracker) firstRow(m Message) {
+	head := &t.pending[0]
+	columns := head.columns
+	if head.kind == opExecute {
+		columns = head.portal.stmt.columns
+	}
+	if head.row == nil {
+		head.row = decodeRow(m, columns, head.portal.resultFormats)
+	}
 }
 
 func (t *Tracker) closeObject(body []byte) {
@@ -326,16 +427,16 @@ func decodeQuery(m Message) string {
 	return q.String
 }
 
-func decodeParse(m Message) (name, sql string) {
+func decodeParse(m Message) (name string, stmt *prepared) {
 	body := m.Body
 	if m.Truncated {
 		body = append(body, 0, 0, 0) // end of SQL, zero parameter types
 	}
 	var p pgproto3.Parse
 	if p.Decode(body) != nil {
-		return "", ""
+		return "", &prepared{}
 	}
-	return p.Name, p.Query
+	return p.Name, &prepared{sql: p.Query, paramTypes: p.ParameterOIDs}
 }
 
 // cutString splits off a leading NUL-terminated string.
