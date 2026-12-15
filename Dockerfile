@@ -4,7 +4,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/interleave ./demo/buggyshop/cmd/buggyshop ./demo/buggyshop/cmd/loadgen
+ARG VERSION
+RUN go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o /out/ ./cmd/interleave ./demo/buggyshop/cmd/buggyshop ./demo/buggyshop/cmd/loadgen
 
 FROM debian:bookworm-slim AS buggyshop
 COPY --from=build /out/buggyshop /out/loadgen /usr/local/bin/
