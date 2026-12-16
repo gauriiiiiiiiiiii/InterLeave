@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -334,6 +336,48 @@ func TestOnlyTheFirstRowOfEachResultIsDecoded(t *testing.T) {
 	}
 	if types != "DCDC" {
 		t.Errorf("decoded messages %s, want DCDC", types)
+	}
+}
+
+// busyListener fails once in the way Accept does when the process has no file
+// descriptors left.
+type busyListener struct {
+	net.Listener
+	failed bool
+}
+
+func (l *busyListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, &net.OpError{Op: "accept", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+	}
+	return l.Listener.Accept()
+}
+
+// Open connections must survive a moment without free file descriptors.
+func TestTooManyOpenFilesDoesNotStopTheProxy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- New(Config{Upstream: fakePostgres(t, answerQueries)}).Serve(ctx, &busyListener{Listener: ln})
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(testTimeout))
+	if err := runQuery(connect(t, conn), "q"); err != nil {
+		t.Error(err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Serve: %v", err)
 	}
 }
 
