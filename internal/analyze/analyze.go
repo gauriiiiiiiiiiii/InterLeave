@@ -179,10 +179,20 @@ func (a *analyzer) readsRow(t *trace.Trace, w int) bool {
 	})
 }
 
+// matchCrossings compares every candidate with one example of each kind, since
+// requests that run the same statements only differ in their values.
 func (a *analyzer) matchCrossings() {
+	var kinds []*hazard
+	seen := map[string]bool{}
+	for i := range a.crossings {
+		h := &a.crossings[i]
+		if id := h.id(); !seen[id] {
+			seen[id] = true
+			kinds = append(kinds, h)
+		}
+	}
 	for _, h := range a.crossings {
-		for i := range a.crossings {
-			other := &a.crossings[i]
+		for _, other := range kinds {
 			if other.read.Table != h.write.Table || other.write.Table != h.read.Table {
 				continue
 			}

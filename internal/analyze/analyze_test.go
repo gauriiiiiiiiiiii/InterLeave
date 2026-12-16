@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -163,6 +164,30 @@ func TestWriteSkewBetweenTwoEndpoints(t *testing.T) {
 	if len(got) != 2 || got[0].Type != WriteSkew || got[1].Type != WriteSkew ||
 		!reflect.DeepEqual(got[0].RacesWith, []string{got[1].Endpoint}) {
 		t.Errorf("got %+v, want one write skew per endpoint", got)
+	}
+}
+
+// Recordings hold thousands of requests of the same kind. Comparing them must
+// not collect every pair.
+func TestWriteSkewCandidatesAreNotMultiplied(t *testing.T) {
+	var requests [][]trace.Record
+	for n := range 40 {
+		requests = append(requests,
+			request(2*n+1, "/raise", "BEGIN", "SELECT discount FROM coupons WHERE id = 1", "UPDATE limits SET max = 9 WHERE id = 1", "COMMIT"),
+			request(2*n+2, "/spend", "BEGIN", "SELECT max FROM limits WHERE id = 1", "UPDATE coupons SET discount = 5 WHERE id = 1", "COMMIT"))
+	}
+	a := &analyzer{schema: schema, traces: trace.Build(slices.Concat(requests...)).Traces, updated: map[string]bool{}}
+	for i := range a.traces {
+		a.inspect(&a.traces[i])
+	}
+	a.matchCrossings()
+	if len(a.hazards) != len(requests) {
+		t.Errorf("%d requests gave %d hazards, want one each", len(requests), len(a.hazards))
+	}
+	for _, f := range run(schema, requests...).Findings {
+		if f.Requests != 40 {
+			t.Errorf("%s: seen in %d requests, want 40", f.Endpoint, f.Requests)
+		}
 	}
 }
 
