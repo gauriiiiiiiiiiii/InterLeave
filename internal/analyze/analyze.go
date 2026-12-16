@@ -179,10 +179,20 @@ func (a *analyzer) readsRow(t *trace.Trace, w int) bool {
 	})
 }
 
+// matchCrossings compares every candidate with one example of each kind, since
+// requests that run the same statements only differ in their values.
 func (a *analyzer) matchCrossings() {
+	var kinds []*hazard
+	seen := map[string]bool{}
+	for i := range a.crossings {
+		h := &a.crossings[i]
+		if id := h.id(); !seen[id] {
+			seen[id] = true
+			kinds = append(kinds, h)
+		}
+	}
 	for _, h := range a.crossings {
-		for i := range a.crossings {
-			other := &a.crossings[i]
+		for _, other := range kinds {
 			if other.read.Table != h.write.Table || other.write.Table != h.read.Table {
 				continue
 			}
@@ -233,10 +243,11 @@ func (a *analyzer) isGuarded(read, write *trace.Access) bool {
 
 // wroteBefore reports whether the transaction changed or inserted the row
 // before read r. It then holds the row lock, or nobody else sees the row yet,
-// so the read can't be outdated.
+// so the read can't be outdated. A statement that affected no row, such as an
+// INSERT ... ON CONFLICT DO NOTHING of an existing one, holds no lock.
 func (a *analyzer) wroteBefore(t *trace.Trace, r int, write *trace.Access) bool {
 	return slices.ContainsFunc(t.Accesses[:r], func(earlier trace.Access) bool {
-		if earlier.Txn != write.Txn || earlier.Table != write.Table {
+		if earlier.Txn != write.Txn || earlier.Table != write.Table || earlier.Rows == 0 {
 			return false
 		}
 		if earlier.Kind == sqlparse.Insert {

@@ -13,6 +13,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gauriiiiiiiiiiii/InterLeave/internal/gate"
@@ -22,6 +23,7 @@ import (
 const (
 	startupTimeout   = 30 * time.Second
 	dialTimeout      = 10 * time.Second
+	acceptRetryDelay = 100 * time.Millisecond
 	relayBufferSize  = 32 << 10
 	defaultTapBuffer = 4096
 )
@@ -91,6 +93,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
+			}
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				// Giving up would also cut the connections that work.
+				s.cfg.Logger.Warn("too many open files, trying again", "err", err)
+				time.Sleep(acceptRetryDelay)
+				continue
 			}
 			return err
 		}

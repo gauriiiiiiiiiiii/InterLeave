@@ -34,7 +34,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; ver
 <dt>Item</dt><dd><code>coupons.used</code></dd>
 <dt>Races with</dt><dd>/redeem, /reset</dd>
 <dt>Seen in</dt><dd>2 of 2 requests, confidence high</dd>
-<dt>Replayed</dt><dd>rule broken in 1 of 2 runs (timed out)</dd>
+<dt>Replayed</dt><dd>rule broken in 1 of 2 runs, HTTP 200 for A and 200 for B (timed out)</dd>
 <dt>Rule</dt><dd><code>SELECT count(*) &lt;= 1 FROM orders</code></dd>
 </dl>
 <h3>What goes wrong</h3>
@@ -66,7 +66,7 @@ table { border-collapse: collapse; width: 100%; } td, th { text-align: left; ver
 <h2>Other scenarios</h2>
 <table>
 <tr><th>Scenario</th><th>Result</th><th>Details</th></tr>
-<tr><td>coupon v2</td><td><span class="status safe">safe</span></td><td>rule broken in 0 of 1 runs, request B had to wait for a lock in 1</td></tr>
+<tr><td>coupon v2</td><td><span class="status safe">safe</span></td><td>rule broken in 0 of 1 runs, request B had to wait for a lock in 1, HTTP 200 for A and 409 for B</td></tr>
 </table>
 
 <h2>Endpoints</h2>
