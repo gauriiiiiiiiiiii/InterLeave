@@ -42,6 +42,20 @@ func runProxy(ctx context.Context, opts proxyOptions) error {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	cfg := proxy.Config{Upstream: opts.upstream, Logger: logger}
 
+	ln, err := net.Listen("tcp", opts.listen)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	if opts.control != "" {
+		cfg.Gate = gate.New()
+		stop, err := serveControl(opts.control, cfg.Gate, logger)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
+	// The events file is opened last, because that deletes the old recording.
 	var sinks []func(uint64, protocol.Event)
 	if !opts.quiet {
 		sinks = append(sinks, logEvent(logger))
@@ -63,18 +77,6 @@ func runProxy(ctx context.Context, opts proxyOptions) error {
 		}
 	}
 
-	if opts.control != "" {
-		cfg.Gate = gate.New()
-		stop, err := serveControl(opts.control, cfg.Gate, logger)
-		if err != nil {
-			return err
-		}
-		defer stop()
-	}
-	ln, err := net.Listen("tcp", opts.listen)
-	if err != nil {
-		return err
-	}
 	logger.Info("proxy listening", "addr", ln.Addr().String(), "upstream", opts.upstream)
 	srv := proxy.New(cfg)
 	err = srv.Serve(ctx, ln)
