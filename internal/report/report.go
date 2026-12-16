@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gauriiiiiiiiiiii/InterLeave/internal/analyze"
@@ -122,7 +123,7 @@ func warnings(r analyze.Report) []string {
 func outcome(c analyze.Confirmation) string {
 	s := fmt.Sprintf("rule broken in %d of %d runs", c.Reproduced, len(c.Runs))
 	waited := 0
-	details := map[string]bool{}
+	details, statusA, statusB := map[string]bool{}, map[int]bool{}, map[int]bool{}
 	for _, r := range c.Runs {
 		if r.Status == analyze.Safe {
 			waited++
@@ -130,14 +131,29 @@ func outcome(c analyze.Confirmation) string {
 		if r.Detail != "" {
 			details[r.Detail] = true
 		}
+		if r.StatusA != 0 {
+			statusA[r.StatusA], statusB[r.StatusB] = true, true
+		}
 	}
 	if waited > 0 {
 		s += fmt.Sprintf(", request B had to wait for a lock in %d", waited)
+	}
+	if len(statusA) > 0 {
+		// Shows requests that never did their work, for example for lack of a login.
+		s += fmt.Sprintf(", HTTP %s for A and %s for B", joinCodes(statusA), joinCodes(statusB))
 	}
 	if len(details) > 0 {
 		s += " (" + strings.Join(slices.Sorted(maps.Keys(details)), "; ") + ")"
 	}
 	return s
+}
+
+func joinCodes(codes map[int]bool) string {
+	var parts []string
+	for _, code := range slices.Sorted(maps.Keys(codes)) {
+		parts = append(parts, strconv.Itoa(code))
+	}
+	return strings.Join(parts, "/")
 }
 
 func label(s analyze.Status) string { return strings.ReplaceAll(string(s), "_", " ") }

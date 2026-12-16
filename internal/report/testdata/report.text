@@ -7,7 +7,7 @@ Note: the proxy lost traffic 1 time, so some requests are incomplete
    item:       coupons.used
    races with: /redeem, /reset
    seen in:    2 of 2 requests, confidence high, id lost-update-1
-   replayed:   rule broken in 1 of 2 runs (timed out)
+   replayed:   rule broken in 1 of 2 runs, HTTP 200 for A and 200 for B (timed out)
    what goes wrong:
      1. A: SELECT used FROM coupons
            (A looks)
@@ -23,4 +23,4 @@ Note: the proxy lost traffic 1 time, so some requests are incomplete
    fix: Create a unique index.
 
 Other scenarios
-  [SAFE] coupon v2: rule broken in 0 of 1 runs, request B had to wait for a lock in 1
+  [SAFE] coupon v2: rule broken in 0 of 1 runs, request B had to wait for a lock in 1, HTTP 200 for A and 409 for B
