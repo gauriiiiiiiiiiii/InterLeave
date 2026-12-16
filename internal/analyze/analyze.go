@@ -233,10 +233,11 @@ func (a *analyzer) isGuarded(read, write *trace.Access) bool {
 
 // wroteBefore reports whether the transaction changed or inserted the row
 // before read r. It then holds the row lock, or nobody else sees the row yet,
-// so the read can't be outdated.
+// so the read can't be outdated. A statement that affected no row, such as an
+// INSERT ... ON CONFLICT DO NOTHING of an existing one, holds no lock.
 func (a *analyzer) wroteBefore(t *trace.Trace, r int, write *trace.Access) bool {
 	return slices.ContainsFunc(t.Accesses[:r], func(earlier trace.Access) bool {
-		if earlier.Txn != write.Txn || earlier.Table != write.Table {
+		if earlier.Txn != write.Txn || earlier.Table != write.Table || earlier.Rows == 0 {
 			return false
 		}
 		if earlier.Kind == sqlparse.Insert {
