@@ -415,7 +415,7 @@ Every wait has a time limit, 5 seconds by default.
 
 | Level | What is tested |
 | --- | --- |
-| Unit tests | Each package. For example 66 SQL statements for the parser, and 40 cases for the rules of the analyzer, both races and safe code. |
+| Unit tests | Each package. For example 66 SQL statements for the parser, and 42 cases for the rules of the analyzer, both races and safe code. |
 | Fuzzing | The Framer, the Tracker, the SQL parser and the tag parser get random input and must never crash. |
 | Real Postgres | Five ways in which a driver can send queries, errors, `COPY`, cancelled queries, 5 MB values. |
 | The whole tool | All six planted races are found, and nothing is reported for the fixed versions. All six are confirmed in 5 of 5 runs. No fixed version is. |
@@ -431,6 +431,10 @@ Every wait has a time limit, 5 seconds by default.
 | The confirmer used an old state of the breakpoint: a race condition in the race detector | a wrong message about why a replay had failed |
 | A row that a transaction had just inserted itself was reported as a lost update, although nobody else can see it yet | reading the analyzer again, then a failing test |
 | A replayed request followed redirects, so the next page ran under the same request ID and could be paused instead | reading the code again, then a failing test |
+| After `INSERT ... ON CONFLICT DO NOTHING`, a lost update was missed. If the row already exists, this statement changes nothing and takes no lock, but the analyzer believed that the row was protected | reading the analyzer again, then a failing test, and two sessions in a real Postgres |
+| The analyzer compared every possible write skew with every other one: 4,000 such requests took 7 seconds and 5.6 GB of memory. Now it compares each with one example of each kind, which takes 0.01 seconds and 47 MB | asking "what if the recording is big?", then measuring |
+| Starting the proxy twice by mistake failed, because the port was in use, but it had already deleted the recording of the first one | reading the order of the steps at startup |
+| When the system had no free file descriptors for a moment, the whole proxy stopped, and all working connections with it | asking what happens to the app if each call fails |
 | Go 1.26.0 had 39 known security problems in its standard library | `govulncheck`; fixed by building with 1.26.12 |
 
 Run the tests with `go test ./...`. This needs Docker. `./demo/run.sh` is the test of the whole thing in containers.
@@ -441,17 +445,17 @@ Run the tests with `go test ./...`. This needs Docker. `./demo/run.sh` is the te
 
 | Workload | Direct, p50 | Plain | `--events` | Live log | `--control` | Transactions per second, plain |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 client, one `SELECT` | 0.09 ms | +0.11 ms | +0.10 ms | +0.12 ms | +0.10 ms | 45% of direct |
-| 8 clients, one `SELECT` | 0.03 ms | +0.31 ms | +0.30 ms | +0.26 ms | +0.24 ms | 15% of direct |
-| 8 clients, 7 statements with writes (TPC-B) | 1.7 ms | +2.2 ms | +2.2 ms | +4.7 ms | +3.6 ms | 51% of direct |
+| 1 client, one `SELECT` | 0.08 ms | +0.09 ms | +0.09 ms | +0.11 ms | +0.09 ms | 47% of direct |
+| 8 clients, one `SELECT` | 0.03 ms | +0.22 ms | +0.23 ms | +0.24 ms | +0.22 ms | 16% of direct |
+| 8 clients, 7 statements with writes (TPC-B) | 1.5 ms | +1.4 ms | +1.6 ms | +1.8 ms | +1.9 ms | 53% of direct |
 
 No message was dropped in any mode.
 
-**These numbers are rough.** The machine was a MacBook (M1 Pro) on battery in Low Power Mode, with Docker Desktop and other busy containers. The same direct run gave between 1,600 and 13,400 transactions per second. So read them like this:
+**These numbers are rough.** The machine was a MacBook (M1 Pro) on battery in Low Power Mode, with Docker Desktop and other busy containers. It became much slower during the fifth round: the direct TPC-B run fell from 7,200 to 900 transactions per second. That is why each mode is compared with the direct run of the same round. In the first four rounds, which were calm, the `SELECT` rows look the same, and TPC-B costs 1.0 ms more in all four modes. So read the numbers like this:
 
-- One statement costs about 0.1 ms more with one client, and about 0.3 ms more with eight.
-- Recording and control cost little compared to plain forwarding, less than this noisy machine can measure. The differences between the four proxy modes in the last row are noise of this kind, too.
-- `pgbench` does nothing but talk to the database, so it shows the worst case. An API request with 10 statements gets 1 to 3 ms slower. That is fine for tests and CI, and one more reason not to use Interleave in production.
+- One statement costs about 0.1 ms more with one client, and about 0.2 ms more with eight.
+- Recording and control cost little compared to plain forwarding. In the calm rounds, the four modes are nearly equal. The larger differences in the last row of the table come from the slow rounds.
+- `pgbench` does nothing but talk to the database, so it shows the worst case. An API request with 10 statements gets about 1 to 2 ms slower. That is fine for tests and CI, and one more reason not to use Interleave in production.
 
 For numbers you want to show to others, run the script again on a quiet machine with a power cable.
 
@@ -475,6 +479,8 @@ The other findings are only **potential**. Many of them are the same shared code
 - **It does not see locks inside the app**, such as a mutex, Redis, or Postgres advisory locks. Analysis may report such code. Confirm mode then says *safe* or *inconclusive*, and not *confirmed*.
 - **"Check in the app, then subtract in SQL" is not reported.** If the code reads a balance, checks it, and then runs `SET balance = balance - 10` without a condition, no update is lost, but the balance can become negative.
 - **A count followed by an insert is only found if the count was zero.** "At most 10 bookings" is not found.
+- **`INSERT ... ON CONFLICT DO UPDATE` is seen only as an insert.** If the app reads a balance and then writes the new one this way, the lost update is not found.
+- **Settings outside of the recorded SQL are not seen**, for example an isolation level set with `ALTER DATABASE`, or a `search_path` other than `public`. This can give findings that are not real. Confirm mode then says *not reproduced*.
 - **Read and write in one pipeline can't be paused.** The result is inconclusive.
 - **Two requests with the same ID look like one request.** This happens, for example, when a client retries with the old `X-Request-ID`. The read of one request and the write of the other can then look like a scope bug that does not exist.
 - **No TLS** between the app and the proxy. It is a tool for development and CI, **not for production**.
@@ -529,11 +535,13 @@ interleave confirm --config interleave.yaml -o report.html
 
 **5. Keep it in CI.** With `--fail-on-race`, the command writes the report and then exits with an error if a race was confirmed. After a fix, use `pause_after` in the scenario: the finding is gone, but the test stays.
 
+Only a proved race makes the command fail. A scenario that could not be forced is *inconclusive*, and the command still succeeds, so look at the report when you add a scenario.
+
 ```
 interleave confirm --config interleave.yaml -o report.html --fail-on-race
 ```
 
-**Write the rule with care.** Think about what the bug would change. For the wallet, "the sum of all balances stays the same" does not notice two equal transfers to the same person, because both balances lose the same transfer. Interleave checks that the rule holds before the requests run, but it can't know whether the rule would notice the bug.
+**Write the rule with care.** Think about what the bug would change. For the wallet, "the sum of all balances stays the same" does not notice two equal transfers to the same person, because both balances lose the same transfer. Interleave checks that the rule holds before the requests run, but it can't know whether the rule would notice the bug. Also look at the HTTP codes in the report. If request B got a 401, for example, it never reached the code that you wanted to test, and the rule holds for the wrong reason.
 
 ## 13. Interview questions
 
@@ -557,7 +565,7 @@ interleave confirm --config interleave.yaml -o report.html --fail-on-race
 | Planted races found and confirmed | 6 of 6, each in 5 of 5 runs |
 | Fixed versions wrongly confirmed | 0 of 6 |
 | Redmine | 73% of the statements understood, 2 races confirmed |
-| Cost of the proxy | about 0.1 to 0.3 ms per statement, measured on a busy laptop |
+| Cost of the proxy | about 0.1 to 0.2 ms per statement, measured on a busy laptop |
 | Postgres versions tested | 14 to 18 |
 
 ### About the project
@@ -667,8 +675,8 @@ The parser understands only statements on one table. In Redmine that is 73%. I c
 **The app has to add comments to its SQL. Isn't that too much work?**
 It is the biggest step for a user. Many tools use the same format, called sqlcommenter, and Rails can do it by configuration. Without tags, Interleave guesses from the timing and lowers the confidence.
 
-**Your benchmark shows only 15% of the direct speed. Isn't that bad?**
-That test does nothing but the smallest possible query, as fast as it can, so nearly all the time is the way through the proxy. What an API request feels is about 0.1 to 0.3 ms per statement. And the numbers come from a busy laptop, so they are only rough.
+**Your benchmark shows only 16% of the direct speed. Isn't that bad?**
+That test does nothing but the smallest possible query, as fast as it can, so nearly all the time is the way through the proxy. What an API request feels is about 0.1 to 0.2 ms per statement. And the numbers come from a busy laptop, so they are only rough.
 
 **Could it run in production?**
 Not today. It has no TLS, it is a single point of failure, and the recording contains customer data. For production I would record only a part of the traffic, without values, and do the replay somewhere else.
